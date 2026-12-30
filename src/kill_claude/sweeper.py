@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from kill_claude.patterns import BANNED_DIRNAMES, BANNED_FILENAMES, PRUNE_DIRS
-from kill_claude.scanner import scan_machine
+from kill_claude.scanner import review_only_machine_paths, scan_machine
 
 
 @dataclass
@@ -464,8 +464,12 @@ def sweep_machine(
     archive_path = bdir / f"claude-machine-backup-{ts}.tar.gz"
     result.backup_archive = str(archive_path)
 
+    review_only = set(review_only_machine_paths(home))
     removable: list[Path] = []
     for item in traces:
+        if item in review_only:
+            result.warnings.append(f"Review manually (kept): {item}")
+            continue
         p = Path(item)
         if p.suffix == ".app" and not include_apps:
             result.warnings.append(

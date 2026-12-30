@@ -54,3 +54,15 @@ async def test_textual_tui_mounts_and_scans(tmp_path: Path) -> None:
         await pilot.pause()
         assert app.query_one("#log") is not None
         assert app.query_one("#stack-list") is not None
+
+
+def test_global_target(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    monkeypatch.chdir(tmp_path)
+    for root in (target, tmp_path):
+        (root / "CLAUDE.md").write_text("rules")
+    result = CliRunner().invoke(main, ["--path", str(target), "sweep", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "CLAUDE.md").exists()
+    assert (target / "AGENTS.md").exists()
