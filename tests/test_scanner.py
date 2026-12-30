@@ -85,8 +85,17 @@ def test_declaude_readme_prose_is_informational_not_blocking(tmp_path: Path) -> 
     assert not report.content_matches
     assert len(report.informational_matches) == 2
 
-    # Real secrets or SDK imports inside README.md still block!
-    (tmp_path / "README.md").write_text("ANTHROPIC_API_KEY=sk-ant-api03-FAKEKEY1234567890\n")
+    # Real secrets or SDK imports inside README.md still block alongside benign prose!
+    (tmp_path / "README.md").write_text(
+        "# Demo\n\nRemoved Claude on 2026-12-30 (#DeClaude).\n"
+        "import anthropic\n"
+        "ANTHROPIC_API_KEY=sk-ant-api03-FAKEKEY1234567890\n"
+    )
+    (tmp_path / "requirements.txt").write_text("anthropic>=0.40\n")
     dirty = scan_repo(tmp_path, include_history=False)
     assert not dirty.is_clean
-    assert {"anthropic_api_key", "anthropic_env_var"} <= {m.rule for m in dirty.content_matches}
+    assert {"anthropic_api_key", "anthropic_env_var", "anthropic_py_sdk"} <= {
+        m.rule for m in dirty.content_matches if m.path == "README.md"
+    }
+    assert any(m.path == "README.md" for m in dirty.informational_matches)
+    assert all(m.path != "requirements.txt" for m in dirty.informational_matches)
