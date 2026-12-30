@@ -1,5 +1,7 @@
 # kill-claude
 
+[![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+
 Move repository instructions, commands, skills and supported MCP configuration to `AGENTS.md`,
 `.agents/` and `.codex/`. Inspect remaining references, optionally rewrite selected Git paths
 and attribution, and generate guards for future commits.
@@ -43,6 +45,7 @@ forensic tools. Use these dedicated community projects directly when you need th
 | [`tornikeo/declaude`](https://github.com/tornikeo/declaude) | MIT | Forensic audit skill for scanning codebases and instruction files for Claude-authored patterns. |
 | [`delip/declauded`](https://github.com/delip/declauded) | MITNC-1.0 *(link only)* | `#DeClaude` community badges and protest declarations (different license from MIT; not vendored here). |
 | [`ediiloupatty/declaude`](https://github.com/ediiloupatty/declaude) | MIT | Rewriting/flushing Claude co-author attribution from GitHub's Contributors graph. |
+| [`no-claude/guard`](https://github.com/no-claude/guard) | MIT | Crawler opt-out (`robots.txt`, Anthropic CIDR blocklists) and optional `MITNC-1.1` / `MITNC-1.0` adoption tooling. |
 
 ## Manual Follow-Ups Outside Local Repo Scope
 
