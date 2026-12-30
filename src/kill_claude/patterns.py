@@ -53,17 +53,15 @@ BANNED_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("claude_plugin_marketplace", re.compile(r"claude-plugins-official|anthropics/claude-plugins")),
 )
 
-# Commit message patterns stripped during history rewrites & blocked by commit-msg hook
-BANNED_COMMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?im)^\s*Co-Authored-By:\s*Claude[^\n]*\n?"),
-    re.compile(r"(?im)^\s*Co-Authored-By:[^\n]*noreply@anthropic\.com[^\n]*\n?"),
-    re.compile(r"(?im)^\s*(?:🤖\s*)?Generated with \[?Claude Code\]?[^\n]*\n?"),
-    re.compile(r"(?im)^\s*Claude-Session-Id:[^\n]*\n?"),
+# Exact path components shared by inspection, rewriting and guards.
+HISTORY_BANNED_PATH_REGEX = r"(?i)(^|/)(claude\.md|claude\.local\.md|\.claudeignore)$|(^|/)(\.claude|\.claude-plugin)(/|$)"
+# Match known bot attribution, not humans whose names begin with Claude.
+BANNED_COMMIT_PATTERNS = (
+    r"(?im)^[ \t]*Co-Authored-By:[ \t]*(?:Claude(?: Code)?[ \t]*<[^>\r\n]+>|[^\r\n]*<(?:noreply|claude-code)@anthropic\.com>)[ \t]*(?:\r?\n|$)",
+    r"(?im)^[ \t]*(?:🤖[ \t]*)?Generated with \[?Claude Code\]?[^\r\n]*(?:\r?\n|$)",
+    r"(?im)^[ \t]*Claude-Session-Id:[^\r\n]*(?:\r?\n|$)",
 )
-
-BANNED_COMMIT_CHECK_RE = re.compile(
-    r"(?i)(co-authored-by:\s*claude|noreply@anthropic\.com|generated with \[?claude code\]?|claude-code@anthropic\.com)"
-)
+BANNED_COMMIT_CHECK_RE = re.compile("|".join(f"(?:{p.removeprefix('(?im)')})" for p in BANNED_COMMIT_PATTERNS), re.I | re.M)
 
 # Machine-level Claude/Anthropic traces (macOS & Linux)
 MACHINE_TRACE_PATHS: tuple[str, ...] = (

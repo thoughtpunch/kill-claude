@@ -59,9 +59,10 @@ def scan(path: Path, no_history: bool, machine: bool, as_json: bool) -> None:
             "content_matches": [m.__dict__ for m in report.content_matches],
             "history_hits": [h.__dict__ for h in report.history_hits],
             "machine_traces": report.machine_traces,
+            "errors": report.errors,
         }
         click.echo(json.dumps(payload, indent=2))
-        sys.exit(0 if report.is_clean else 1)
+        sys.exit(2 if report.errors else 0 if report.is_clean else 1)
 
     table = Table(title=f"kill-claude scan: {report.root}")
     table.add_column("Category", style="bold")
@@ -76,7 +77,9 @@ def scan(path: Path, no_history: bool, machine: bool, as_json: bool) -> None:
     if machine:
         table.add_row("Machine traces", str(len(report.machine_traces)), ", ".join(report.machine_traces[:3]))
     console.print(table)
-    sys.exit(0 if report.is_clean else 1)
+    for error in report.errors:
+        console.print(f"Scan incomplete: {error}")
+    sys.exit(2 if report.errors else 0 if report.is_clean else 1)
 
 
 @main.command()

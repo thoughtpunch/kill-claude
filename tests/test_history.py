@@ -50,3 +50,19 @@ def test_rewrite_git_history_purges_paths_and_trailers_with_backup(tmp_path: Pat
     assert "Co-Authored-By: Claude" not in _git(repo, "log", "-1", "--format=%B")
     assert _git(repo, "remote", "get-url", "origin") == "https://github.com/example/sample-repo.git"
     assert res.force_push_hint is not None
+
+
+def test_exact_path_and_attribution_patterns() -> None:
+    import re
+
+    from kill_claude.history import HISTORY_BANNED_PATH_REGEX, MESSAGE_CALLBACK
+
+    assert re.search(HISTORY_BANNED_PATH_REGEX, "docs/CLAUDE.md")
+    assert not re.search(HISTORY_BANNED_PATH_REGEX, "docs/CLAUDE.md.example")
+    assert not re.search(HISTORY_BANNED_PATH_REGEX, "docs/CLAUDE.md.bak")
+    namespace = {}
+    exec("def callback(message):\n" + "\n".join("    " + line for line in MESSAGE_CALLBACK.splitlines()), namespace)
+    callback = namespace["callback"]
+    original = b"Human message\n\n\nCo-Authored-By: Claudette <human@example.com>\n\xff"
+    assert callback(original) == original
+    assert callback(b"Human message\nCo-Authored-By: Claude <noreply@anthropic.com>\n") == b"Human message\n"

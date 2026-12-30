@@ -58,3 +58,20 @@ def test_scan_machine_uses_home_override(tmp_path: Path) -> None:
     (tmp_path / ".claude.json").write_text("{}")
     traces = scan_machine(home_override=tmp_path)
     assert len(traces) == 2
+
+
+def test_dotenv_and_lockfiles_are_scanned_without_leaking_snippets(tmp_path: Path) -> None:
+    key = "sk-ant-api03-FAKEKEY1234567890"
+    (tmp_path / ".env.local").write_text(f"ANTHROPIC_API_KEY={key}\n")
+    (tmp_path / "uv.lock").write_text('name = "anthropic"\n')
+    report = scan_repo(tmp_path, include_history=False)
+    assert {m.rule for m in report.content_matches} >= {
+        "anthropic_api_key", "anthropic_env_var", "anthropic_py_dependency",
+    }
+    assert all(key not in m.snippet for m in report.content_matches)
+
+
+def test_oversized_scan_is_incomplete(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("print(1)")
+    report = scan_repo(tmp_path, include_history=False, max_file_bytes=1)
+    assert report.errors and not report.is_clean

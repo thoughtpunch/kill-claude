@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,7 @@ from kill_claude.patterns import (
     BANNED_CONTENT_PATTERNS,
     BANNED_DIRNAMES,
     BANNED_FILENAMES,
+    HISTORY_BANNED_PATH_REGEX,
     MACHINE_TRACE_PATHS,
     PRUNE_DIRS,
 )
@@ -42,6 +44,7 @@ class ScanReport:
     content_matches: list[ContentMatch] = field(default_factory=list)
     history_hits: list[HistoryHit] = field(default_factory=list)
     machine_traces: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
     @property
     def is_clean(self) -> bool:
@@ -53,6 +56,7 @@ class ScanReport:
             or self.content_matches
             or self.history_hits
             or self.machine_traces
+            or self.errors
         )
 
     @property
@@ -86,7 +90,7 @@ TEXT_FILENAMES: frozenset[str] = frozenset({
 
 def _is_scannable_text(path: Path) -> bool:
     name_l = path.name.lower()
-    if name_l in TEXT_FILENAMES:
+    if name_l.startswith(".env") or name_l.endswith(".lock") or name_l in TEXT_FILENAMES:
         return True
     if path.suffix.lower() in TEXT_EXTENSIONS:
         return True
@@ -103,7 +107,11 @@ def scan_repo(
     root = root.resolve()
     report = ScanReport(root=root)
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    if not root.is_dir():
+        report.errors.append("Scan root is not a directory")
+        return report
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda exc: report.errors.append(str(exc))):
         p = Path(dirpath)
         # Do not descend into nested git repos unless scanning root itself
         if p != root and (p / ".git").exists():
@@ -115,7 +123,7 @@ def scan_repo(
         for d in sorted(dirnames):
             if d in PRUNE_DIRS:
                 continue
-            if d in BANNED_DIRNAMES:
+            if d.lower() in BANNED_DIRNAMES:
                 report.banned_dirs.append(str((p / d).relative_to(root)))
                 continue
             kept_dirs.append(d)
@@ -147,9 +155,11 @@ def scan_repo(
 
             try:
                 if fpath.stat().st_size > max_file_bytes:
+                    report.errors.append(f"Skipped oversized file: {rel}")
                     continue
                 text = fpath.read_text(encoding="utf-8", errors="ignore")
             except OSError:
+                report.errors.append(f"Unable to read: {rel}")
                 continue
 
             # Skip kill-claude's own pattern definitions if dogfooding
@@ -157,11 +167,14 @@ def scan_repo(
                 continue
 
             for idx, line in enumerate(text.splitlines(), start=1):
+                if (fpath.name.lower().startswith("requirements") or fpath.name.lower() in
+                        {"pyproject.toml", "uv.lock", "poetry.lock", "pipfile", "pipfile.lock"}):
+                    if re.search(r'(?i)(?:^\s*|["\'])(?:anthropic|claude-agent-sdk|langchain-anthropic)(?:["\']|[<>=!~;\[\s]|$)', line):
+                        report.content_matches.append(ContentMatch(rel, idx, "anthropic_py_dependency", "<REDACTED source content>"))
+
                 for rule_name, regex in BANNED_CONTENT_PATTERNS:
                     if regex.search(line):
-                        snippet = line.strip()[:120]
-                        if rule_name == "anthropic_api_key":
-                            snippet = "<REDACTED sk-ant-...>"
+                        snippet = "<REDACTED source content>"
                         report.content_matches.append(
                             ContentMatch(path=rel, line_no=idx, rule=rule_name, snippet=snippet)
                         )
@@ -193,14 +206,16 @@ def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
             sha, msg = record.split("\x1f", 1)
             m = BANNED_COMMIT_CHECK_RE.search(msg)
             if m:
-                hits.append(HistoryHit(commit=sha[:10], kind="commit_message", detail=m.group(0)))
+                hits.append(HistoryHit(commit=sha[:10], kind="commit_message", detail="Matched prohibited attribution"))
 
     # 2. Historical paths matching CLAUDE.md / .claude / .claude-plugin
     proc_p = subprocess.run(
         [
             "git", "-C", str(root), "log", "--all", "--diff-filter=A",
             "--name-only", "--format=%H", "--",
-            "*CLAUDE.md", "*CLAUDE.local.md", "*.claude*", "*.claude-plugin*",
+            ":(icase,glob)**/CLAUDE.md", ":(icase,glob)**/CLAUDE.local.md",
+            ":(icase,glob)**/.claudeignore", ":(icase,glob)**/.claude/**",
+            ":(icase,glob)**/.claude-plugin/**",
         ],
         capture_output=True,
         text=True,
@@ -215,7 +230,7 @@ def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
                 continue
             if len(s) == 40 and all(c in "0123456789abcdef" for c in s):
                 current_sha = s[:10]
-            elif current_sha:
+            elif current_sha and re.search(HISTORY_BANNED_PATH_REGEX, s):
                 key = (current_sha, s)
                 if key not in seen_paths:
                     seen_paths.add(key)

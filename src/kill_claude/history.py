@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from kill_claude.patterns import BANNED_COMMIT_PATTERNS, HISTORY_BANNED_PATH_REGEX
 from kill_claude.scanner import scan_git_history
 
 
@@ -24,22 +25,13 @@ class HistoryRewriteResult:
     error: str | None = None
 
 
-# Exact path-component, case-insensitive regex for git-filter-repo --invert-paths
-HISTORY_BANNED_PATH_REGEX = r"(?i)(^|/)(claude\.md|claude\.local\.md|\.claudeignore|\.claude/|\.claude-plugin/)"
-
-MESSAGE_CALLBACK = r"""
+# Surrogateescape preserves non-UTF8 bytes; leave unrelated messages unchanged.
+MESSAGE_CALLBACK = f"""
 import re
-text = message.decode("utf-8", errors="replace")
-patterns = [
-    r"(?im)^\s*Co-Authored-By:\s*Claude[^\n]*\n?",
-    r"(?im)^\s*Co-Authored-By:[^\n]*noreply@anthropic\.com[^\n]*\n?",
-    r"(?im)^\s*(?:🤖\s*)?Generated with \[?Claude Code\]?[^\n]*\n?",
-    r"(?im)^\s*Claude-Session-Id:[^\n]*\n?",
-]
-for pat in patterns:
+text = message.decode("utf-8", errors="surrogateescape")
+for pat in {BANNED_COMMIT_PATTERNS!r}:
     text = re.sub(pat, "", text)
-text = re.sub(r"\n{3,}", "\n\n", text).rstrip() + "\n"
-return text.encode("utf-8")
+return text.encode("utf-8", errors="surrogateescape")
 """.strip()
 
 
@@ -131,7 +123,7 @@ def rewrite_git_history(
     broot.mkdir(parents=True, exist_ok=True)
     mirror_path = broot / f"{repo.name}-{ts}.git"
     bak_proc = subprocess.run(
-        ["git", "clone", "--mirror", str(repo), str(mirror_path)],
+        ["git", "clone", "--mirror", "--no-hardlinks", str(repo), str(mirror_path)],
         capture_output=True,
         text=True,
         check=False,
