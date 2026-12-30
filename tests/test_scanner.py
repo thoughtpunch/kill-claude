@@ -75,3 +75,18 @@ def test_oversized_scan_is_incomplete(tmp_path: Path) -> None:
     (tmp_path / "a.py").write_text("print(1)")
     report = scan_repo(tmp_path, include_history=False, max_file_bytes=1)
     assert report.errors and not report.is_clean
+
+
+def test_declaude_readme_prose_is_informational_not_blocking(tmp_path: Path) -> None:
+    (tmp_path / "README.md").write_text("# Demo\n\nRemoved Claude and Anthropic on 2026-12-30 (#DeClaude).\n")
+    (tmp_path / "CHANGELOG.md").write_text("## 2026-12-30\n- Removed Claude tooling.\n")
+    report = scan_repo(tmp_path, include_history=False)
+    assert report.is_clean
+    assert not report.content_matches
+    assert len(report.informational_matches) == 2
+
+    # Real secrets or SDK imports inside README.md still block!
+    (tmp_path / "README.md").write_text("ANTHROPIC_API_KEY=sk-ant-api03-FAKEKEY1234567890\n")
+    dirty = scan_repo(tmp_path, include_history=False)
+    assert not dirty.is_clean
+    assert {"anthropic_api_key", "anthropic_env_var"} <= {m.rule for m in dirty.content_matches}
