@@ -119,8 +119,25 @@ class StatementPRResult:
     error: str | None = None
 
 
-def _run(cmd: list[str], cwd: Path, timeout: int = 90) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+def _run(
+    cmd: list[str], cwd: Path, timeout: int = 90, *, input_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd, cwd=cwd, input=input_text, capture_output=True, text=True, timeout=timeout, check=False
+    )
+
+
+def _find_gitignored_paths(repo: Path, rel_paths: list[str]) -> tuple[list[str], str | None]:
+    """Return paths matched by .gitignore via NUL-delimited stdin (no pathspec magic)."""
+    if not rel_paths:
+        return [], None
+    payload = "\0".join(rel_paths) + "\0"
+    chk = _run(["git", "check-ignore", "--stdin", "-z"], cwd=repo, input_text=payload)
+    if chk.returncode == 1:
+        return [], None
+    if chk.returncode == 0:
+        return [p for p in chk.stdout.split("\0") if p], None
+    return [], f"Unable to verify .gitignore rules ({chk.stderr.strip() or f'exit {chk.returncode}'})."
 
 
 def render_statement(
@@ -295,6 +312,115 @@ def open_statement_pr(
         )
         return res
 
+    # Verify HEAD is on intended base branch and matches origin/<base> (prevent shipping unrelated local commits)
+    current = _run(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo)
+    if current.returncode or current.stdout.strip() != res.base_branch:
+        res.error = f"Check out the intended base branch {res.base_branch} before publishing."
+        return res
+
+    remote_base = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{res.base_branch}"], cwd=repo)
+    local_head = _run(["git", "rev-parse", "HEAD"], cwd=repo)
+    if local_head.returncode != 0 or not local_head.stdout.strip():
+        res.error = "Unable to resolve HEAD commit."
+        return res
+    head_sha = local_head.stdout.strip()
+    if remote_base.returncode == 0 and remote_base.stdout.strip():
+        if head_sha != remote_base.stdout.strip():
+            res.error = (
+                f"Local base branch '{res.base_branch}' differs from origin/{res.base_branch} "
+                f"(unpushed or behind commits would be shipped). Sync with origin/{res.base_branch} before publishing."
+            )
+            return res
+
+    # On apply (or when origin is a local remote), verify live origin/<base> SHA to catch stale tracking refs
+    origin_url = _run(["git", "remote", "get-url", "origin"], cwd=repo)
+    if origin_url.returncode == 0 and origin_url.stdout.strip():
+        url = origin_url.stdout.strip()
+        is_local_remote = url.startswith("/") or url.startswith("file://") or (repo / url).exists()
+        if not dry_run or is_local_remote:
+            live = _run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{res.base_branch}"], cwd=repo, timeout=30)
+            if live.returncode != 0:
+                res.error = f"Unable to verify live origin/{res.base_branch}: {live.stderr.strip()}"
+                return res
+            live_lines = [line for line in live.stdout.splitlines() if line.strip()]
+            if live_lines:
+                live_sha = live_lines[0].split()[0]
+                if live_sha != head_sha:
+                    res.error = (
+                        f"Local base branch '{res.base_branch}' differs from live origin/{res.base_branch} "
+                        f"(stale tracking ref). Run `git fetch origin` and sync before publishing."
+                    )
+                    return res
+
+    existing_branch = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo)
+    if existing_branch.returncode == 0:
+        res.error = f"Cannot create branch {branch}: branch already exists."
+        return res
+
+    # Pre-flight source & destination inventory check (shared across dry_run and apply for parity)
+    paths: set[str] = set()
+    dest_checks: set[str] = set()
+    if with_sweep:
+        for row in _inventory(repo):
+            for source in row.sources + row.links:
+                if source.name.lower() == ".mcp.json":
+                    res.error = "Review MCP credentials and migrate separately before publication."
+                    return res
+                relative = str(source.relative_to(repo))
+                ignored = _run(["git", "--literal-pathspecs", "ls-files", "--others", "--ignored",
+                                "--exclude-standard", "--", relative], cwd=repo)
+                if ignored.returncode or ignored.stdout:
+                    res.error = "Review ignored migration sources before publication."
+                    return res
+                paths.add(relative)
+                sl = source.name.lower()
+                if source in row.links:
+                    dest_checks.add(relative)
+                if sl == "claude.md":
+                    dest_checks.add(str((row.parent / "AGENTS.md").relative_to(repo)))
+                elif sl == ".claude" and source.is_dir() and not source.is_symlink():
+                    dest_skills = row.parent / ".agents" / "skills"
+                    dest_checks.add(str(dest_skills.relative_to(repo)))
+                    sdir = source / "skills"
+                    if sdir.is_dir() and not sdir.is_symlink():
+                        for item in sorted(sdir.iterdir()):
+                            if item.name.startswith("."):
+                                continue
+                            if item.is_dir() and not item.is_symlink():
+                                dest_checks.add(str((dest_skills / item.name).relative_to(repo)))
+                                for child in item.rglob("*"):
+                                    if child.is_file() or child.is_symlink():
+                                        rel_child = child.relative_to(item)
+                                        dest_checks.add(str((dest_skills / item.name / rel_child).relative_to(repo)))
+                            elif item.is_file() and item.suffix == ".md":
+                                dest_checks.add(str((dest_skills / item.stem / "SKILL.md").relative_to(repo)))
+                    cdir = source / "commands"
+                    if cdir.is_dir() and not cdir.is_symlink():
+                        for item in sorted(cdir.iterdir()):
+                            if not item.name.startswith(".") and item.is_file() and item.suffix == ".md":
+                                dest_checks.add(str((dest_skills / item.stem / "SKILL.md").relative_to(repo)))
+                elif sl == ".claude-plugin":
+                    dest_checks.add(str((row.parent / "plugin.json").relative_to(repo)))
+                    dest_checks.add(str((row.parent / ".codex-plugin/plugin.json").relative_to(repo)))
+            for name in ("AGENTS.md", ".agents/skills", "plugin.json", ".codex-plugin/plugin.json"):
+                paths.add(str((row.parent / name).relative_to(repo)))
+    if with_docs:
+        dest_checks.update(["README.md", "CHANGELOG.md"])
+    if with_guards:
+        gr_preview = install_guards(repo, dry_run=True, activate_githooks=False)
+        dest_checks.update(gr_preview.files_written)
+
+    ignored_dests, ign_err = _find_gitignored_paths(repo, sorted(dest_checks))
+    if ign_err:
+        res.error = ign_err
+        return res
+    if ignored_dests:
+        res.error = (
+            f"Migration destination '{ignored_dests[0]}' is ignored by .gitignore; tracked deletions would ship "
+            "without migrated files. Update .gitignore before publishing."
+        )
+        return res
+
     if dry_run:
         if with_sweep:
             sw = sweep_repo(repo, migrate=True, dry_run=True)
@@ -320,26 +446,6 @@ def open_statement_pr(
         res.error = "GitHub CLI (`gh`) is not installed. Install `gh` and run `gh auth login` first."
         return res
 
-    current = _run(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo)
-    if current.returncode or current.stdout.strip() != res.base_branch:
-        res.error = f"Check out the intended base branch {res.base_branch} before publishing."
-        return res
-    paths = set()
-    if with_sweep:
-        for row in _inventory(repo):
-            for source in row.sources + row.links:
-                if source.name.lower() == ".mcp.json":
-                    res.error = "Review MCP credentials and migrate separately before publication."
-                    return res
-                relative = str(source.relative_to(repo))
-                ignored = _run(["git", "--literal-pathspecs", "ls-files", "--others", "--ignored",
-                                "--exclude-standard", "--", relative], cwd=repo)
-                if ignored.returncode or ignored.stdout:
-                    res.error = "Review ignored migration sources before publication."
-                    return res
-                paths.add(relative)
-            for name in ("AGENTS.md", ".agents/skills", "plugin.json", ".codex-plugin/plugin.json"):
-                paths.add(str((row.parent / name).relative_to(repo)))
     chk = _run(["git", "checkout", "-b", branch], cwd=repo)
     if chk.returncode != 0:
         res.error = f"Cannot create branch {branch}: {chk.stderr.strip()}"
