@@ -89,7 +89,7 @@ TEXT_FILENAMES: frozenset[str] = frozenset({
 })
 
 
-DOC_PROSE_EXTENSIONS: frozenset[str] = frozenset({".md", ".rst", ".txt"})
+DOC_PROSE_EXTENSIONS: frozenset[str] = frozenset({".md", ".mdx", ".rst", ".adoc"})
 AGENT_DOC_FILENAMES: frozenset[str] = frozenset({"agents.md", "agents.override.md", "gemini.md", "skill.md"})
 
 
