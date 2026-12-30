@@ -77,6 +77,7 @@ kill-claude sweep .                   # Dry-run preview of migration & removal
 kill-claude sweep . --apply           # Migrate CLAUDE.md/.claude/.mcp.json -> AGENTS.md/.agents/.codex
 ## Review and commit the sweep first
 kill-claude history . --apply         # Mirror-backup + git-filter-repo purge of Claude paths & Co-Authored-By trailers
+kill-claude history . --apply --rewrite-authors --prune-claude-branches --include-mcp-workflows  # Opt-in deep history cleanup
 kill-claude guard .                   # Auto-detect stacks & install CI + git hooks + native linter bans
 kill-claude guard . --all-stacks      # Install ban configs for all Top-20 languages & frameworks
 kill-claude pr . --mitnc-note         # Dry-run preview of a #DeClaude statement PR (README + CHANGELOG + sweep)

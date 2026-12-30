@@ -99,3 +99,37 @@ def test_declaude_readme_prose_is_informational_not_blocking(tmp_path: Path) -> 
     }
     assert any(m.path == "README.md" for m in dirty.informational_matches)
     assert all(m.path != "requirements.txt" for m in dirty.informational_matches)
+
+
+def test_scanner_admits_license_mdx_pipfile_and_blocks_code_named_readme(tmp_path: Path) -> None:
+    (tmp_path / "LICENSE").write_text("MIT\nANTHROPIC_API_KEY=sk-ant-api03-SYNTHETICLICENSEKEY\n")
+    (tmp_path / "guide.mdx").write_text("# Guide\n\nANTHROPIC_API_KEY=sk-ant-api03-SYNTHETICMDXKEY\n")
+    (tmp_path / "Pipfile").write_text('[packages]\nanthropic = "*"\n')
+    (tmp_path / "README.py").write_text("# Claude helper\n")
+    (tmp_path / "license-check.sh").write_text("# Anthropic check\n")
+
+    report = scan_repo(tmp_path, include_history=False)
+    assert not report.is_clean
+    matched_paths = {m.path for m in report.content_matches}
+    assert {"LICENSE", "guide.mdx", "Pipfile", "README.py", "license-check.sh"} <= matched_paths
+    info_paths = {m.path for m in report.informational_matches}
+    assert "README.py" not in info_paths
+    assert "license-check.sh" not in info_paths
+
+
+def test_scan_machine_detects_darwin_keychain_metadata_only(tmp_path: Path, monkeypatch) -> None:
+    from kill_claude.scanner import review_only_machine_paths
+
+    called: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        called.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="keychain: ...", stderr="")
+
+    monkeypatch.setattr("kill_claude.scanner.sys.platform", "darwin")
+    monkeypatch.setattr("kill_claude.scanner.shutil.which", lambda name: "/usr/bin/security")
+    monkeypatch.setattr("kill_claude.scanner.subprocess.run", fake_run)
+
+    items = review_only_machine_paths(tmp_path, include_keychain=True)
+    assert "keychain:Claude Code-credentials" in items
+    assert called and "-w" not in called[0]

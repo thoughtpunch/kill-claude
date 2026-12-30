@@ -181,3 +181,32 @@ def test_worktree_does_not_disable_shared_hooks(tmp_path: Path) -> None:
     result = install_guards(checkout)
     assert result.skipped_conflicts and not result.git_hooks_configured
     assert _git(root, "config", "--local", "--get", "core.hooksPath", check=False).returncode == 1
+
+
+def test_custom_workflow_not_overwritten_and_custom_hook_key_blocked(tmp_path: Path) -> None:
+    from kill_claude.scanner import scan_git_history
+
+    _git(tmp_path, "init", "-b", "main")
+    wf = tmp_path / ".github" / "workflows" / "block-anthropic.yml"
+    wf.parent.mkdir(parents=True)
+    custom_body = "name: Block Anthropic & Claude\njobs:\n  custom:\n    runs-on: ubuntu-latest\n"
+    wf.write_text(custom_body)
+
+    res = install_guards(tmp_path, dry_run=False, activate_githooks=False)
+    assert any("block-anthropic.yml" in c for c in res.skipped_conflicts)
+    assert wf.read_text() == custom_body
+
+    # A key staged inside .githooks/custom.sh MUST be blocked by .githooks/pre-commit AND caught in history
+    custom_hook = tmp_path / ".githooks" / "custom.sh"
+    custom_hook.write_text("KEY=sk-ant-api03-SYNTHETICKEY123456\n")
+    _git(tmp_path, "add", ".githooks/pre-commit", ".githooks/custom.sh")
+    hook_run = subprocess.run(["sh", str(tmp_path / ".githooks" / "pre-commit")], cwd=tmp_path, capture_output=True)
+    assert hook_run.returncode == 1
+
+    # Even if committed with --no-verify and later deleted, scan_git_history catches it
+    _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-verify", "-m", "add key")
+    custom_hook.unlink()
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-verify", "-m", "rm key")
+    hits = scan_git_history(tmp_path)
+    assert any(h.kind == "historical_content" for h in hits)

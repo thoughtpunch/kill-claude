@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -117,6 +118,14 @@ class StatementPRResult:
     files_updated: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
+
+
+_URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
+
+
+def _redact_stderr(text: str) -> str:
+    """Redact userinfo credentials in remote URLs before surfacing git errors."""
+    return _URL_CREDS_RE.sub(r"\1***@", text.strip())
 
 
 def _run(
@@ -332,26 +341,6 @@ def open_statement_pr(
             )
             return res
 
-    # On apply (or when origin is a local remote), verify live origin/<base> SHA to catch stale tracking refs
-    origin_url = _run(["git", "remote", "get-url", "origin"], cwd=repo)
-    if origin_url.returncode == 0 and origin_url.stdout.strip():
-        url = origin_url.stdout.strip()
-        is_local_remote = url.startswith("/") or url.startswith("file://") or (repo / url).exists()
-        if not dry_run or is_local_remote:
-            live = _run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{res.base_branch}"], cwd=repo, timeout=30)
-            if live.returncode != 0:
-                res.error = f"Unable to verify live origin/{res.base_branch}: {live.stderr.strip()}"
-                return res
-            live_lines = [line for line in live.stdout.splitlines() if line.strip()]
-            if live_lines:
-                live_sha = live_lines[0].split()[0]
-                if live_sha != head_sha:
-                    res.error = (
-                        f"Local base branch '{res.base_branch}' differs from live origin/{res.base_branch} "
-                        f"(stale tracking ref). Run `git fetch origin` and sync before publishing."
-                    )
-                    return res
-
     existing_branch = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo)
     if existing_branch.returncode == 0:
         res.error = f"Cannot create branch {branch}: branch already exists."
@@ -372,6 +361,32 @@ def open_statement_pr(
                 if ignored.returncode or ignored.stdout:
                     res.error = "Review ignored migration sources before publication."
                     return res
+                if source.is_symlink():
+                    target = source.resolve()
+                    is_approved = (
+                        target.is_relative_to(repo)
+                        and target.is_file()
+                        and (
+                            target.name.lower() == "claude.md"
+                            or (".claude" in target.relative_to(repo).parts and target.suffix.lower() == ".md")
+                        )
+                    )
+                    if not is_approved:
+                        res.error = (
+                            f"Symlink '{relative}' does not resolve to an approved CLAUDE.md source; "
+                            "review manually before publication."
+                        )
+                        return res
+                    target_rel = str(target.relative_to(repo))
+                    t_ign = _run(["git", "--literal-pathspecs", "ls-files", "--others", "--ignored",
+                                  "--exclude-standard", "--", target_rel], cwd=repo)
+                    t_trk = _run(["git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", target_rel], cwd=repo)
+                    if t_ign.returncode or t_ign.stdout or t_trk.returncode != 0:
+                        res.error = (
+                            f"Symlink target '{target_rel}' for '{relative}' is ignored or untracked; "
+                            "review manually before publication."
+                        )
+                        return res
                 paths.add(relative)
                 sl = source.name.lower()
                 if source in row.links:
@@ -421,15 +436,52 @@ def open_statement_pr(
         )
         return res
 
+    # Verify live origin/<base> SHA: fail closed on apply (and on local remotes during dry-run)
+    # when origin is missing, the base branch does not exist remotely, or the SHA differs.
+    origin_url = _run(["git", "remote", "get-url", "origin"], cwd=repo)
+    has_origin = origin_url.returncode == 0 and bool(origin_url.stdout.strip())
+    if not has_origin:
+        if not dry_run:
+            res.error = "Remote 'origin' is not configured; cannot verify base branch before publishing."
+            return res
+    else:
+        url = origin_url.stdout.strip()
+        is_local_remote = url.startswith("/") or url.startswith("file://") or (repo / url).exists()
+        if not dry_run or is_local_remote:
+            live = _run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{res.base_branch}"], cwd=repo, timeout=30)
+            if live.returncode != 0:
+                res.error = f"Unable to verify live origin/{res.base_branch}: {_redact_stderr(live.stderr)}"
+                return res
+            live_lines = [line for line in live.stdout.splitlines() if line.strip()]
+            if len(live_lines) != 1:
+                res.error = (
+                    f"Base branch '{res.base_branch}' was not found on origin. "
+                    "Push or select an existing remote base before publishing."
+                )
+                return res
+            live_sha = live_lines[0].split()[0]
+            if live_sha != head_sha:
+                res.error = (
+                    f"Local base branch '{res.base_branch}' differs from live origin/{res.base_branch} "
+                    f"(stale tracking ref). Run `git fetch origin` and sync before publishing."
+                )
+                return res
+
     if dry_run:
         if with_sweep:
             sw = sweep_repo(repo, migrate=True, dry_run=True)
             res.files_updated.extend(sw.migrated + [f"delete:{r}" for r in sw.removed])
             res.warnings.extend(sw.warnings)
+            if sw.failed or sw.warnings:
+                res.error = "Preview detected sweep warnings that would block publication; review warnings first."
+                return res
         if with_guards:
             gr = install_guards(repo, dry_run=True, activate_githooks=False)
             res.files_updated.extend(gr.files_written)
             res.warnings.extend(gr.skipped_conflicts)
+            if gr.skipped_conflicts:
+                res.error = "Preview detected guard conflicts that would block publication; resolve conflicts first."
+                return res
         if with_docs:
             res.files_updated.extend(
                 update_statement_docs(
@@ -507,7 +559,7 @@ def open_statement_pr(
 
     push = _run(["git", "push", "-u", "origin", branch], cwd=repo, timeout=120)
     if push.returncode != 0:
-        res.error = f"git push failed: {push.stderr.strip()}"
+        res.error = f"git push failed: {_redact_stderr(push.stderr)}"
         return res
 
     pr = _run(

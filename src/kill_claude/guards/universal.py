@@ -15,7 +15,8 @@ _ATTRIBUTION = (
     r"[^<>]*<(noreply|claude-code)@anthropic\.com>)[[:space:]]*$|"
     r"(🤖[[:space:]]*)?generated with \[?claude( code)?\]?([[:space:](]|$)|claude-session-id:)"
 )
-_CONTENT = "(sk-ant-(api|admin|oat)[A-Za-z0-9_-]{10,}|ANTHROPIC_API_KEY|CLAUDE_CODE_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|claude-(sonnet|opus|haiku)-[0-9]|@anthropic-ai/|@ai-sdk/anthropic|@langchain/anthropic|(^|[[:space:]])(import|from)[[:space:]]+(anthropic|claude_agent_sdk|langchain_anthropic)([^[:alnum:]_]|$)|claude_agent_sdk|github\\.com/anthropics/anthropic-sdk-go|anthropic\\.claude-|claude-plugins-official|api\\.anthropic\\.com)"
+_KEY_PATTERN = "sk-ant-(api|admin|oat)[A-Za-z0-9_-]{10,}"
+_CONTENT = "(ANTHROPIC_API_KEY|CLAUDE_CODE_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|claude-((sonnet|opus|haiku)-[0-9]|[0-9])|@anthropic-ai/|@ai-sdk/anthropic|@langchain/anthropic|(^|[[:space:]])(import|from)[[:space:]]+(anthropic|claude_agent_sdk|langchain_anthropic)([^[:alnum:]_]|$)|claude_agent_sdk|github\\.com/anthropics/anthropic-sdk-go|anthropic\\.claude-|claude-plugins-official|api\\.anthropic\\.com)"
 
 _INDEX_CHECK = r"""set -eu
 check() {
@@ -32,7 +33,8 @@ if [ -n "$banned" ]; then
   echo "BLOCKED by kill-claude: prohibited configuration path." >&2
   exit 1
 fi
-check git grep --cached -I -E '{_CONTENT}' -- ':!.githooks/*' ':!.github/workflows/block-anthropic.yml' ':!.gitlab/ci/block-anthropic.yml' ':!.pre-commit-config.yaml' ':!.kill-claude/*'
+check git grep --cached -I -E '{_KEY_PATTERN}'
+check git grep --cached -I -E '{_CONTENT}' -- ':!.githooks/pre-commit' ':!.githooks/commit-msg' ':!.github/workflows/block-anthropic.yml' ':!.gitlab/ci/block-anthropic.yml' ':!.pre-commit-config.yaml' ':!.kill-claude/*'
 """ + r"""check git grep --cached -iI -E "(^[[:space:]]*|[\"'])(anthropic|claude-agent-sdk|langchain-anthropic)([\"'<>=!~;[:space:]]|\\[|$)" -- '*requirements*.txt' '*pyproject.toml' '*uv.lock' '*poetry.lock' '*Pipfile*'
 """
 
@@ -53,6 +55,7 @@ done
 """
 
 GITHUB_WORKFLOW_YML = """\
+# Managed by kill-claude
 name: Block Anthropic & Claude
 
 on:

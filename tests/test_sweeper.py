@@ -174,3 +174,15 @@ def test_machine_link_names_and_review_only_profiles(tmp_path: Path) -> None:
     assert (tmp_path / ".claude-work").exists() and result.warnings
     with tarfile.open(result.backup_archive) as archive:
         assert archive.getmember(".claude").linkname == "custom"
+
+
+def test_sweeper_refuses_reverse_symlink_chain_to_arbitrary_secret_file(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("DATABASE_PASSWORD=synthetic-secret\n")
+    (tmp_path / "CLAUDE.md").symlink_to(".env")
+    (tmp_path / "AGENTS.md").symlink_to("CLAUDE.md")
+
+    res = sweep_repo(tmp_path, dry_run=False)
+    assert res.warnings
+    assert any("approved Claude instruction files" in w for w in res.warnings)
+    assert (tmp_path / "AGENTS.md").is_symlink()
+    assert (tmp_path / "CLAUDE.md").is_symlink()

@@ -5,12 +5,17 @@ from __future__ import annotations
 import shlex
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from kill_claude.patterns import BANNED_COMMIT_PATTERNS, HISTORY_BANNED_PATH_REGEX
 from kill_claude.scanner import scan_git_history
+
+HISTORY_MCP_AND_WORKFLOW_REGEX = (
+    r"(?i)(^|/)\.mcp\.json$|(^|/)\.github/workflows/claude[^/]*\.ya?ml$"
+)
 
 
 @dataclass
@@ -21,6 +26,7 @@ class HistoryRewriteResult:
     hits_after: int = 0
     backup_mirror: str | None = None
     command_ran: list[str] = field(default_factory=list)
+    pruned_branches: list[str] = field(default_factory=list)
     force_push_hint: str | None = None
     error: str | None = None
 
@@ -57,6 +63,35 @@ def _read_origin_config(repo: Path) -> list[tuple[str, str]]:
     return entries
 
 
+def _build_claude_mailmap(repo: Path, author_name: str, author_email: str) -> str:
+    """Build a git-filter-repo --mailmap mapping Claude bot identities to the requested human identity."""
+    identities: set[tuple[str, str]] = {
+        ("claude[bot]", "claude[bot]@users.noreply.github.com"),
+        ("Claude", "noreply@anthropic.com"),
+        ("Claude Code", "claude-code@anthropic.com"),
+    }
+    log = subprocess.run(
+        ["git", "-C", str(repo), "log", "--all", "--format=%an%x1f%ae%n%cn%x1f%ce"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    if log.returncode == 0:
+        for line in log.stdout.splitlines():
+            if "\x1f" not in line:
+                continue
+            name, email = line.split("\x1f", 1)
+            if "claude[bot]" in name.lower() or email.lower().endswith("@anthropic.com"):
+                identities.add((name.strip(), email.strip()))
+    lines = [
+        f"{author_name} <{author_email}> {old_name} <{old_email}>"
+        for old_name, old_email in sorted(identities)
+        if old_email
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def rewrite_git_history(
     repo: Path,
     *,
@@ -64,11 +99,19 @@ def rewrite_git_history(
     backup_root: Path | None = None,
     strip_paths: bool = True,
     strip_trailers: bool = True,
+    rewrite_authors: bool = False,
+    author_name: str | None = None,
+    author_email: str | None = None,
+    prune_claude_branches: bool = False,
+    include_mcp_workflows: bool = False,
 ) -> HistoryRewriteResult:
     """Purge Claude paths and commit trailers from git history using git-filter-repo.
 
     Requires a clean working tree, creates a full ``git clone --mirror`` backup first,
     restores full ``remote.origin.*`` settings, and never force-pushes automatically.
+    Opt-in flags also support ``--mailmap`` author rewriting for ``claude[bot]`` /
+    ``@anthropic.com``, local ``claude/*`` branch pruning, and ``.mcp.json`` /
+    ``.github/workflows/claude*.yml`` history purging.
     """
     repo = repo.resolve()
     errors: list[str] = []
@@ -87,24 +130,57 @@ def rewrite_git_history(
     if errors:
         result.error = "; ".join(errors)
         return result
-    if not strip_paths and not strip_trailers:
+    if not any((strip_paths, strip_trailers, rewrite_authors, prune_claude_branches, include_mcp_workflows)):
         result.error = "No history rewrite operation selected"
         return result
-    if not has_git_filter_repo():
+    needs_filter_repo = any((strip_paths, strip_trailers, rewrite_authors, include_mcp_workflows))
+    if needs_filter_repo and not has_git_filter_repo():
         result.error = (
             "git-filter-repo is not installed. Install it first "
             "(e.g. `brew install git-filter-repo` or `pipx install git-filter-repo`)."
         )
         return result
 
-    cmd = ["git-filter-repo", "--force", "--preserve-commit-encoding", "--preserve-commit-hashes"]
+    resolved_name = author_name
+    resolved_email = author_email
+    if rewrite_authors:
+        if not resolved_name:
+            gn = subprocess.run(["git", "-C", str(repo), "config", "--get", "user.name"], capture_output=True, text=True, check=False)
+            resolved_name = gn.stdout.strip() if gn.returncode == 0 else ""
+        if not resolved_email:
+            ge = subprocess.run(["git", "-C", str(repo), "config", "--get", "user.email"], capture_output=True, text=True, check=False)
+            resolved_email = ge.stdout.strip() if ge.returncode == 0 else ""
+        if not resolved_name or not resolved_email:
+            result.error = (
+                "Author rewriting requires git user.name and user.email (or pass --author-name and --author-email)."
+            )
+            return result
+        if any(ch in resolved_name or ch in resolved_email for ch in ("\n", "\r", "<", ">")):
+            result.error = "Author name and email must not contain newlines or angle brackets."
+            return result
+
+    path_regexes: list[str] = []
     if strip_paths:
-        cmd.extend(["--invert-paths", "--path-regex", HISTORY_BANNED_PATH_REGEX])
+        path_regexes.append(HISTORY_BANNED_PATH_REGEX)
+    if include_mcp_workflows:
+        path_regexes.append(HISTORY_MCP_AND_WORKFLOW_REGEX)
+
+    cmd = ["git-filter-repo", "--force", "--preserve-commit-encoding", "--preserve-commit-hashes"]
+    if path_regexes:
+        combined_rx = "(?i)" + "|".join(f"(?:{rx.removeprefix('(?i)')})" for rx in path_regexes)
+        cmd.extend(["--invert-paths", "--path-regex", combined_rx])
     if strip_trailers:
         cmd.extend(["--message-callback", MESSAGE_CALLBACK])
-    result.command_ran = cmd
+    result.command_ran = cmd if needs_filter_repo else []
 
     if dry_run:
+        if prune_claude_branches:
+            cl_refs = subprocess.run(
+                ["git", "-C", str(repo), "for-each-ref", "--format=%(refname:short)", "refs/heads/claude/"],
+                capture_output=True, text=True, errors="surrogateescape", check=False,
+            )
+            if cl_refs.returncode == 0:
+                result.pruned_branches = [b for b in cl_refs.stdout.splitlines() if b.strip()]
         return result
 
     # Safety gate: refuse to rewrite a dirty working tree / index (uncommitted work isn't in mirror)
@@ -120,6 +196,18 @@ def rewrite_git_history(
             "Commit or stash your working tree first."
         )
         return result
+
+    if prune_claude_branches:
+        cur_branch = subprocess.run(
+            ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
+            capture_output=True, text=True, errors="surrogateescape", check=False,
+        )
+        if cur_branch.returncode == 0 and cur_branch.stdout.strip().lower().startswith("claude/"):
+            result.error = (
+                f"Currently checked out on '{cur_branch.stdout.strip()}'. "
+                "Check out another branch (e.g. main) before pruning claude/* branches."
+            )
+            return result
 
     # Capture complete origin remote config before git-filter-repo strips it
     origin_entries = _read_origin_config(repo)
@@ -152,14 +240,42 @@ def rewrite_git_history(
         return result
     result.backup_mirror = str(mirror_path)
 
-    # Execute git-filter-repo
+    # Optional: delete local claude/* branches after mirror backup so filter-repo doesn't keep them alive
+    if prune_claude_branches:
+        for line in refs.stdout.splitlines():
+            _oid, ref = line.split(" ", 1)
+            if ref.lower().startswith("refs/heads/claude/"):
+                short = ref.removeprefix("refs/heads/")
+                del_proc = subprocess.run(
+                    ["git", "-C", str(repo), "branch", "-D", short],
+                    capture_output=True, text=True, errors="surrogateescape", check=False,
+                )
+                if del_proc.returncode != 0:
+                    result.error = f"Failed to delete local branch {short}: {del_proc.stderr.strip()}"
+                    return result
+                result.pruned_branches.append(short)
+
+    # Execute git-filter-repo (with temporary --mailmap file if rewrite_authors is enabled)
+    mailmap_path: Path | None = None
     try:
-        proc = subprocess.run(cmd, cwd=repo, capture_output=True, check=False)
-        if proc.returncode:
-            detail = proc.stderr.decode(errors="replace").strip()
-            result.error = f"git-filter-repo failed (backup at {mirror_path}): {detail}"
+        run_cmd = list(cmd)
+        if needs_filter_repo:
+            if rewrite_authors and resolved_name and resolved_email:
+                mailmap_text = _build_claude_mailmap(repo, resolved_name, resolved_email)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".mailmap", delete=False) as mf:
+                    mf.write(mailmap_text)
+                    mailmap_path = Path(mf.name)
+                run_cmd.extend(["--mailmap", str(mailmap_path)])
+                result.command_ran = run_cmd
+            proc = subprocess.run(run_cmd, cwd=repo, capture_output=True, check=False)
+            if proc.returncode:
+                detail = proc.stderr.decode(errors="replace").strip()
+                result.error = f"git-filter-repo failed (backup at {mirror_path}): {detail}"
     except OSError as exc:
         result.error = f"Rewrite failed (backup at {mirror_path}): {exc}"
+    finally:
+        if mailmap_path and mailmap_path.exists():
+            mailmap_path.unlink(missing_ok=True)
 
     # The filter can remove origin before failing. Restore only missing entries.
     remaining = _read_origin_config(repo)
@@ -180,6 +296,9 @@ def rewrite_git_history(
         for line in refs.stdout.splitlines():
             oid, ref = line.split(" ", 1)
             if ref.lower().startswith("refs/heads/claude/"):
+                if prune_claude_branches:
+                    short = ref.removeprefix("refs/heads/")
+                    hints.append(f"git -C {qrepo} push origin --delete {shlex.quote(short)}")
                 continue
             lease = shlex.quote(f"--force-with-lease={ref}:{oid}")
             hints.append(f"git -C {qrepo} push {lease} origin {shlex.quote(ref)}")

@@ -88,12 +88,16 @@ def test_open_statement_pr_apply_with_mocked_git_and_gh(tmp_path: Path, monkeypa
     (tmp_path / "CLAUDE.md").write_text("# Legacy rules\n")
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-m", "init")
+    _git(tmp_path, "remote", "add", "origin", "https://github.com/example/demo.git")
+    head_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
 
     calls: list[list[str]] = []
     real_run = subprocess.run
 
     def fake_run(cmd, cwd=None, **kwargs):
         calls.append(cmd)
+        if cmd[:2] == ["git", "ls-remote"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{head_sha}\trefs/heads/main\n", stderr="")
         if cmd[:2] == ["git", "push"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:3] == ["gh", "pr", "create"]:
@@ -294,3 +298,60 @@ def test_pr_apply_against_real_bare_remote_pushes_only_migration_files(tmp_path:
     ).stdout.splitlines()
     assert set(changed) == {"AGENTS.md", "CHANGELOG.md", "CLAUDE.md", "README.md"}
     assert len(gh_calls) == 1 and gh_calls[0][:3] == ["gh", "pr", "create"]
+
+
+def test_pr_blocks_symlink_chain_to_ignored_secret_and_missing_remote_base(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("kill_claude.pr.shutil.which", lambda name: "/usr/bin/gh")
+
+    # 1. P0 regression: AGENTS.md -> CLAUDE.md -> ignored .env must be refused before materializing or pushing
+    bare = tmp_path / "origin-sym.git"
+    _git(tmp_path, "init", "--bare", str(bare))
+    repo = tmp_path / "sym-repo"
+    _git(tmp_path, "clone", str(bare), str(repo))
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text("DATABASE_PASSWORD=synthetic-secret\n")
+    (repo / "CLAUDE.md").symlink_to(".env")
+    (repo / "AGENTS.md").symlink_to("CLAUDE.md")
+    _git(repo, "add", ".gitignore", "CLAUDE.md", "AGENTS.md")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "push", "-u", "origin", "HEAD:main")
+    _git(repo, "checkout", "-B", "main")
+    _git(repo, "remote", "set-head", "origin", "main")
+
+    for dry in (True, False):
+        r = open_statement_pr(repo, dry_run=dry)
+        assert r.error and "approved CLAUDE.md" in r.error
+    assert (repo / "AGENTS.md").is_symlink()
+
+    # 2. P1 regression: missing remote base branch must fail closed BEFORE pushing any local commits
+    bare2 = tmp_path / "origin-other.git"
+    _git(tmp_path, "init", "--bare", str(bare2))
+    other = tmp_path / "other-init"
+    _git(tmp_path, "clone", str(bare2), str(other))
+    _git(other, "config", "user.name", "Test")
+    _git(other, "config", "user.email", "test@example.com")
+    (other / "README.md").write_text("other\n")
+    _git(other, "add", ".")
+    _git(other, "commit", "-m", "other")
+    _git(other, "push", "-u", "origin", "HEAD:other")
+
+    repo_missing = tmp_path / "missing-base"
+    repo_missing.mkdir()
+    _git(repo_missing, "init", "-b", "main")
+    _git(repo_missing, "config", "user.name", "Test")
+    _git(repo_missing, "config", "user.email", "test@example.com")
+    _git(repo_missing, "remote", "add", "origin", str(bare2))
+    (repo_missing / "CLAUDE.md").write_text("# Old\n")
+    (repo_missing / "private.txt").write_text("unpublished\n")
+    _git(repo_missing, "add", ".")
+    _git(repo_missing, "commit", "-m", "private local main")
+
+    for dry in (True, False):
+        r2 = open_statement_pr(repo_missing, base_branch="main", dry_run=dry)
+        assert r2.error and "was not found on origin" in r2.error
+    refs = subprocess.check_output(
+        ["git", "-C", str(bare2), "for-each-ref", "--format=%(refname:short)"], text=True
+    ).splitlines()
+    assert refs == ["other"]

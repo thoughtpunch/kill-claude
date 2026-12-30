@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -80,17 +82,21 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset({
     ".swift", ".ex", ".exs", ".c", ".cc", ".cpp", ".h", ".hpp", ".dart",
     ".sh", ".bash", ".zsh", ".tf", ".tfvars", ".hcl", ".yml", ".yaml",
     ".json", ".toml", ".xml", ".gradle", ".props", ".csproj", ".gemspec",
-    ".md", ".txt", ".env", ".example", ".dockerfile",
+    ".md", ".mdx", ".rst", ".adoc", ".txt", ".env", ".example", ".dockerfile",
 })
 
 TEXT_FILENAMES: frozenset[str] = frozenset({
     "dockerfile", "makefile", "gemfile", "rakefile", "cmakelists.txt",
     "package.json", "pyproject.toml", "cargo.toml", "go.mod", "pom.xml",
-    ".gitignore", "go.sum", "readme", "composer.json", "pubspec.yaml", "mix.exs", "package.swift",
+    "pipfile", "pipfile.lock",
+    ".gitignore", "go.sum", "readme", "license", "copying", "notice",
+    "changelog", "contributing", "security", "code_of_conduct",
+    "composer.json", "pubspec.yaml", "mix.exs", "package.swift",
 })
 
 
 DOC_PROSE_EXTENSIONS: frozenset[str] = frozenset({".md", ".mdx", ".rst", ".adoc"})
+DOC_PROSE_PREFIXES: tuple[str, ...] = ("readme", "changelog", "license", "copying", "notice", "contributing")
 AGENT_DOC_FILENAMES: frozenset[str] = frozenset({"agents.md", "agents.override.md", "gemini.md", "skill.md"})
 
 
@@ -99,16 +105,22 @@ def _is_informational_doc(path: Path) -> bool:
     name_l = path.name.lower()
     if name_l in AGENT_DOC_FILENAMES:
         return False
-    if name_l.startswith(("readme", "changelog", "license", "notice", "contributing")):
+    suffix_l = path.suffix.lower()
+    if suffix_l in DOC_PROSE_EXTENSIONS:
         return True
-    return path.suffix.lower() in DOC_PROSE_EXTENSIONS
+    if suffix_l in {"", ".txt"} and name_l.startswith(DOC_PROSE_PREFIXES):
+        return True
+    return False
 
 
 def _is_scannable_text(path: Path) -> bool:
     name_l = path.name.lower()
+    suffix_l = path.suffix.lower()
     if name_l.startswith((".env", "requirements")) or name_l.endswith(".lock") or name_l in TEXT_FILENAMES:
         return True
-    if path.suffix.lower() in TEXT_EXTENSIONS:
+    if suffix_l in {"", ".txt"} and name_l.startswith(DOC_PROSE_PREFIXES):
+        return True
+    if suffix_l in TEXT_EXTENSIONS:
         return True
     return False
 
@@ -248,19 +260,38 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
         errors.append("Unable to inspect Git commit history")
 
     # Git performs the diff search locally. Return only commit identifiers.
+    # 1a. Unconditional API key check across ALL paths (generated guard files only hold regexes, never real keys).
+    seen_content_oids: set[str] = set()
+    key_content = subprocess.run(
+        ["git", "-C", str(root), "log", "--all", "--format=%H", "--no-ext-diff",
+         "--no-textconv", "--diff-filter=AM", "-G",
+         r"sk-ant-(api|admin|oat)[A-Za-z0-9_-]{10,}"],
+        capture_output=True, check=False,
+    )
+    if key_content.returncode and errors is not None:
+        errors.append("Unable to inspect historical credentials")
+    for oid in key_content.stdout.decode("ascii", errors="replace").splitlines():
+        if oid and oid not in seen_content_oids:
+            seen_content_oids.add(oid)
+            hits.append(HistoryHit(commit=oid[:10], kind="historical_content",
+                                   detail="Review historical credential, workflow or endpoint reference"))
+
+    # 1b. Non-key workflow/endpoint/env references (exclude only exact managed guard paths, not arbitrary .githooks/*).
     content = subprocess.run(
         ["git", "-C", str(root), "log", "--all", "--format=%H", "--no-ext-diff",
          "--no-textconv", "--diff-filter=AM", "-G",
-         r"ANTHROPIC_API_KEY|sk-ant-(api|admin|oat)|CLAUDE_CODE_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|api\.anthropic\.com",
-         "--", ":!.kill-claude/*", ":!.githooks/*", ":!.github/workflows/block-anthropic.yml",
-         ":!.gitlab/ci/block-anthropic.yml"],
+         r"ANTHROPIC_API_KEY|CLAUDE_CODE_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|api\.anthropic\.com",
+         "--", ":!.kill-claude/*", ":!.githooks/pre-commit", ":!.githooks/commit-msg",
+         ":!.github/workflows/block-anthropic.yml", ":!.gitlab/ci/block-anthropic.yml"],
         capture_output=True, check=False,
     )
     if content.returncode and errors is not None:
         errors.append("Unable to inspect historical content")
     for oid in content.stdout.decode("ascii", errors="replace").splitlines():
-        hits.append(HistoryHit(commit=oid[:10], kind="historical_content",
-                               detail="Review historical credential, workflow or endpoint reference"))
+        if oid and oid not in seen_content_oids:
+            seen_content_oids.add(oid)
+            hits.append(HistoryHit(commit=oid[:10], kind="historical_content",
+                                   detail="Review historical credential, workflow or endpoint reference"))
 
     # 2. Historical paths matching CLAUDE.md / .claude / .claude-plugin
     proc_p = subprocess.run(
@@ -301,14 +332,23 @@ def scan_machine(home_override: Path | None = None) -> list[str]:
             candidate = Path(raw)
         if candidate.exists() or candidate.is_symlink():
             found.append(str(candidate))
-    return found + review_only_machine_paths(home)
+    return found + review_only_machine_paths(home, include_keychain=home_override is None)
 
 
-def review_only_machine_paths(home: Path) -> list[str]:
-    """Surface possible alternate profiles without authorizing removal."""
+def review_only_machine_paths(home: Path, *, include_keychain: bool = False) -> list[str]:
+    """Surface possible alternate profiles and OS credential entries without authorizing removal."""
     found = []
     for pattern in (".claude-*", ".vscode/extensions/anthropic.claude-code-*"):
         for path in sorted(home.glob(pattern)):
             if str(path) not in found:
                 found.append(str(path))
+    if include_keychain and sys.platform == "darwin" and shutil.which("security"):
+        # Metadata-only existence check (never pass -w to print secrets).
+        proc = subprocess.run(
+            ["security", "find-generic-password", "-s", "Claude Code-credentials"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            found.append("keychain:Claude Code-credentials")
     return found

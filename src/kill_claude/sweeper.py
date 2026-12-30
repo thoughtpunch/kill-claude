@@ -387,6 +387,7 @@ def _apply_inventory(
     root = result.root
     dry_run = result.dry_run
     # Rescue all consumers before any source disappears, including cross-directory links.
+    # Only materialize links whose resolved terminal target is an approved Claude instruction file.
     rescued_paths: set[Path] = set()
     for row in plan:
         for link in row.links:
@@ -395,6 +396,16 @@ def _apply_inventory(
                 continue
             if not target.is_relative_to(root) or not target.is_file():
                 result.warnings.append(f"Unresolved or external instruction link: {link.relative_to(root)}")
+                continue
+            rel_parts = target.relative_to(root).parts
+            is_approved_target = (
+                target.name.lower() == "claude.md"
+                or (".claude" in rel_parts and target.suffix.lower() == ".md")
+            )
+            if not is_approved_target:
+                result.warnings.append(
+                    f"Instruction link resolves outside approved Claude instruction files (kept for manual review): {link.relative_to(root)}"
+                )
                 continue
             content = _neutralize_markdown(target.read_text(encoding="utf-8"))
             if not dry_run:
@@ -637,7 +648,7 @@ def sweep_machine(
     archive_path = bdir / f"claude-machine-backup-{ts}-{os.urandom(6).hex()}.tar.gz"
     result.backup_archive = str(archive_path)
 
-    review_only = set(review_only_machine_paths(home))
+    review_only = set(review_only_machine_paths(home, include_keychain=home_override is None))
     removable: list[Path] = []
     for item in traces:
         if item in review_only:

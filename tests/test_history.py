@@ -155,3 +155,52 @@ def test_lease_rejects_diverged_bare_origin_without_clobbering(tmp_path: Path) -
     push = subprocess.run(shlex.split(result.force_push_hint), capture_output=True, text=True)
     assert push.returncode != 0
     assert _git(origin, "rev-parse", "main") == remote_tip
+
+
+@pytest.mark.skipif(not has_git_filter_repo(), reason="git-filter-repo not installed")
+def test_history_rewrite_authors_prune_branches_and_mcp_workflows(tmp_path: Path) -> None:
+    from kill_claude.scanner import scan_git_history
+
+    repo = tmp_path / "full-hist"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Real Maintainer")
+    _git(repo, "config", "user.email", "maintainer@example.com")
+    _git(repo, "remote", "add", "origin", "https://example.invalid/repo.git")
+
+    (repo / "app.py").write_text("print('ok')\n")
+    (repo / ".mcp.json").write_text('{"mcpServers":{}}\n')
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "claude.yml").write_text("uses: anthropics/claude-code-action@v1\n")
+    _git(repo, "add", ".")
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-m", "bot commit"],
+        env={
+            "PATH": subprocess.os.environ["PATH"],
+            "GIT_AUTHOR_NAME": "claude[bot]",
+            "GIT_AUTHOR_EMAIL": "claude[bot]@users.noreply.github.com",
+            "GIT_COMMITTER_NAME": "claude[bot]",
+            "GIT_COMMITTER_EMAIL": "claude[bot]@users.noreply.github.com",
+        },
+        check=True,
+        capture_output=True,
+    )
+    _git(repo, "branch", "claude/auto-fix")
+
+    res = rewrite_git_history(
+        repo,
+        dry_run=False,
+        backup_root=tmp_path / "bak",
+        rewrite_authors=True,
+        prune_claude_branches=True,
+        include_mcp_workflows=True,
+    )
+    assert res.error is None
+    assert res.hits_after == 0
+    assert res.pruned_branches == ["claude/auto-fix"]
+    assert "claude/auto-fix" not in _git(repo, "branch", "--list")
+    assert "push origin --delete claude/auto-fix" in (res.force_push_hint or "")
+    assert not (repo / ".mcp.json").exists()
+    assert not (repo / ".github" / "workflows" / "claude.yml").exists()
+    assert _git(repo, "log", "-1", "--format=%an <%ae>") == "Real Maintainer <maintainer@example.com>"
+    assert scan_git_history(repo) == []
