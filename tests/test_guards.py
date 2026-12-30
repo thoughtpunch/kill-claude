@@ -113,3 +113,71 @@ def test_nested_stack_detection_and_fragment_status(tmp_path: Path) -> None:
     result = install_guards(tmp_path, stack_ids=["python", "ruby-rails"], activate_githooks=False)
     assert result.integration_required == ["python"]
     assert result.ci_scripts_generated == ["ruby-rails"]
+
+
+def test_nested_scripts_block_only_matching_manifests_and_fail_closed(tmp_path: Path) -> None:
+    _git(tmp_path, "init")
+    nested = tmp_path / "apps" / "client"
+    nested.mkdir(parents=True)
+    examples = {
+        "ruby-rails": ("Gemfile", "gem 'anthropic'"),
+        "elixir-phoenix": ("mix.exs", '{:anthropix, "~> 1"}'),
+        "dart-flutter": ("pubspec.yaml", "  flutter_claude: any"),
+        "cpp-cmake": ("CMakeLists.txt", "add_library(anthropic-cpp)"),
+        "terraform-iac": ("Dockerfile", "RUN claude-code"),
+    }
+    for stack in TOP_20_STACKS:
+        if not stack.executable:
+            continue
+        name, content = examples[stack.id]
+        manifest = nested / name
+        for value, status in [("clean", 0), (content, 1)]:
+            manifest.write_text(value)
+            _git(tmp_path, "add", ".")
+            run = subprocess.run(["sh", "-c", stack.content], cwd=tmp_path, capture_output=True)
+            assert run.returncode == status, (name, run.stderr)
+    install_guards(tmp_path, all_stacks=True, activate_githooks=False)
+    assert not install_guards(tmp_path, all_stacks=True, activate_githooks=False).skipped_conflicts
+
+
+def test_generated_ci_and_hook_paths_attribution_and_git_errors(tmp_path: Path) -> None:
+    import os
+
+    from kill_claude.guards.universal import _CI_CHECK, PRE_COMMIT_HOOK_SH
+
+    def run(script: str, before: str = "") -> int:
+        return subprocess.run(["sh", "-c", script], cwd=tmp_path, capture_output=True,
+                              env={**os.environ, "PUSH_BEFORE": before}).returncode
+
+    assert run(_CI_CHECK) == 2
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.name", "Test")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "commit", "--allow-empty", "-m", "Co-Authored-By: Claude <human@example.com>")
+    assert run(_CI_CHECK) == 0
+    assert run(_CI_CHECK, "unknown-ref") == 2
+    _git(tmp_path, "commit", "--allow-empty", "-m", "msg\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+    assert run(_CI_CHECK) == 1
+    for name, expected in [("CLAUDE.md.example", 0), ("CLAUDE.md", 1), ("requirements.txt", 1)]:
+        path = tmp_path / "café" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("anthropic>=0.40" if name == "requirements.txt" else "rules")
+        _git(tmp_path, "add", ".")
+        assert run(PRE_COMMIT_HOOK_SH) == expected
+        _git(tmp_path, "reset", "HEAD")
+        path.unlink()
+
+
+def test_worktree_does_not_disable_shared_hooks(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init")
+    _git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init")
+    hook = root / ".git/hooks/pre-push"
+    hook.write_text("#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+    checkout = tmp_path / "linked"
+    _git(root, "worktree", "add", "--detach", str(checkout))
+    result = install_guards(checkout)
+    assert result.skipped_conflicts and not result.git_hooks_configured
+    assert _git(root, "config", "--local", "--get", "core.hooksPath", check=False).returncode == 1

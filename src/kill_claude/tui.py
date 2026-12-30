@@ -20,6 +20,7 @@ from textual.widgets import (
 
 from kill_claude.guards.registry import TOP_20_STACKS, detect_stacks, install_guards
 from kill_claude.history import has_git_filter_repo, rewrite_git_history
+from kill_claude.pr import open_statement_pr
 from kill_claude.scanner import scan_machine, scan_repo
 from kill_claude.sweeper import sweep_machine, sweep_repo
 
@@ -117,6 +118,23 @@ class KillClaudeApp(App[None]):
                         yield Button("Install Selected Guards + CI", id="btn-install-guards", variant="success")
                         yield Button("Install ALL Top-20 Guards", id="btn-install-all", variant="primary")
 
+            with TabPane("5. Open Statement PR", id="statement-pr"):
+                with VerticalScroll(classes="panel"):
+                    yield Static(
+                        "Create a clean [bold]#DeClaude[/bold] PR migrating this repo, updating "
+                        "[bold]README.md[/bold] & [bold]CHANGELOG.md[/bold], and explaining why "
+                        "(privacy/telemetry, research freedom, developer autonomy)."
+                    )
+                    yield Checkbox("Sweep & migrate Claude configs -> AGENTS.md / .agents / .codex", value=True, id="chk-pr-sweep")
+                    yield Checkbox("Also install CI workflows & Top-20 stack ban guards", value=False, id="chk-pr-guards")
+                    yield Checkbox("Update README.md & CHANGELOG.md with dated #DeClaude statement", value=True, id="chk-pr-docs")
+                    yield Checkbox("Include informational link to the-shop/mitnc (MIT + No Capture; does not change LICENSE)", value=False, id="chk-pr-mitnc")
+                    yield Checkbox("Tag @anthropics in PR body/comment (never tags unrelated personal @claude handle)", value=False, id="chk-pr-mention")
+                    yield Checkbox("Post a separate PR comment", value=False, id="chk-pr-comment")
+                    yield Checkbox("Dry-run preview only (uncheck to push branch & open PR via gh)", value=True, id="chk-pr-dry")
+                    with Horizontal(classes="controls"):
+                        yield Button("Preview / Open Statement PR", id="btn-open-pr", variant="primary")
+
         yield RichLog(id="log", highlight=True, markup=True)
         yield Footer()
 
@@ -183,6 +201,8 @@ class KillClaudeApp(App[None]):
             self._log(f"[bold cyan]Machine cleanup ({mode}): backup={res.backup_archive}[/bold cyan]")
             for r in res.removed:
                 self._log(f"  [red]REMOVE[/red] {r}")
+            for warning in res.warnings:
+                self._log(f"Warning: {warning}")
         elif bid == "btn-run-history":
             if not has_git_filter_repo():
                 self._log("[bold red]git-filter-repo not installed (`brew install git-filter-repo`).[/bold red]")
@@ -199,13 +219,18 @@ class KillClaudeApp(App[None]):
             if res.error:
                 self._log(f"[bold red]ERROR:[/bold red] {res.error}")
             elif res.dry_run:
-                self._log(f"[yellow]DRY-RUN:[/yellow] {res.hits_before} history hit(s) would be rewritten. Check confirmation box to execute.")
+                self._log(f"[yellow]DRY-RUN:[/yellow] {res.hits_before} history finding(s). Rewrite covers selected paths and trailers. Check confirmation box to execute.")
             else:
                 self._log(
-                    f"[bold green]History rewritten![/bold green] hits {res.hits_before} -> {res.hits_after}\n"
+                    f"[bold green]History findings after path and trailer rewrite[/bold green] hits {res.hits_before} -> {res.hits_after}\n"
                     f"  Mirror backup: {res.backup_mirror}\n"
-                    f"  Push when ready: {res.force_push_hint or '(no origin remote)'}"
                 )
+                remaining = scan_repo(self.target_dir, include_history=False)
+                if res.hits_after or not remaining.is_clean:
+                    self._log(f"Review required: {remaining.total_findings} working-tree findings, "
+                              f"{len(remaining.errors)} scan errors, {res.hits_after} historical findings.")
+                elif res.force_push_hint:
+                    self._log(f"Push after review: {res.force_push_hint}")
         elif bid in ("btn-install-guards", "btn-install-all"):
             sel_list = self.query_one("#stack-list", SelectionList)
             stacks = None if bid == "btn-install-all" else list(sel_list.selected)
@@ -226,6 +251,26 @@ class KillClaudeApp(App[None]):
                 self._log(f"Manual native linter integration required: {', '.join(res.integration_required)}")
             if res.ci_scripts_generated:
                 self._log(f"CI scripts generated (not verified active): {', '.join(res.ci_scripts_generated)}")
+        elif bid == "btn-open-pr":
+            dry_run = self.query_one("#chk-pr-dry", Checkbox).value
+            res = open_statement_pr(
+                self.target_dir,
+                preset="declaude",
+                with_sweep=self.query_one("#chk-pr-sweep", Checkbox).value,
+                with_guards=self.query_one("#chk-pr-guards", Checkbox).value,
+                with_docs=self.query_one("#chk-pr-docs", Checkbox).value,
+                mitnc_note=self.query_one("#chk-pr-mitnc", Checkbox).value,
+                mention_org=self.query_one("#chk-pr-mention", Checkbox).value,
+                post_comment=self.query_one("#chk-pr-comment", Checkbox).value,
+                dry_run=dry_run,
+            )
+            if res.error:
+                self._log(f"[bold red]ERROR:[/bold red] {res.error}")
+            elif res.dry_run:
+                self._log(f"[yellow]PR DRY-RUN:[/yellow] {res.branch} -> {res.base_branch} ({len(res.files_updated)} change(s))")
+                self._log(res.pr_body)
+            else:
+                self._log(f"[bold green]PR CREATED:[/bold green] {res.pr_url}")
 
 
 def run_tui(target_dir: Path) -> None:

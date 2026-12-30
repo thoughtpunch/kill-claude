@@ -8,6 +8,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from kill_claude.guards import TOP_20_STACKS, generate_universal_guards
 from kill_claude.patterns import (
     BANNED_COMMIT_CHECK_RE,
     BANNED_CONTENT_PATTERNS,
@@ -84,7 +85,7 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset({
 TEXT_FILENAMES: frozenset[str] = frozenset({
     "dockerfile", "makefile", "gemfile", "rakefile", "cmakelists.txt",
     "package.json", "pyproject.toml", "cargo.toml", "go.mod", "pom.xml",
-    "composer.json", "pubspec.yaml", "mix.exs", "package.swift",
+    ".gitignore", "go.sum", "readme", "composer.json", "pubspec.yaml", "mix.exs", "package.swift",
 })
 
 
@@ -106,6 +107,8 @@ def scan_repo(
     """Scan a repository directory (read-only) for Claude/Anthropic traces."""
     root = root.resolve()
     report = ScanReport(root=root)
+    generated = {name: content for name, (content, _) in generate_universal_guards().items()}
+    generated.update({guard.output_path: guard.content for guard in TOP_20_STACKS})
 
     if not root.is_dir():
         report.errors.append("Scan root is not a directory")
@@ -113,10 +116,12 @@ def scan_repo(
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda exc: report.errors.append(str(exc))):
         p = Path(dirpath)
-        # Do not descend into nested git repos unless scanning root itself
-        if p != root and (p / ".git").exists():
-            dirnames[:] = []
-            continue
+        if include_history and (p / ".git").exists():
+            hits = scan_git_history(p, errors=report.errors)
+            for hit in hits:
+                if p != root:
+                    hit.detail = f"{p.relative_to(root)}: {hit.detail}"
+                report.history_hits.append(hit)
 
         # Record banned directories before pruning them
         kept_dirs: list[str] = []
@@ -162,8 +167,8 @@ def scan_repo(
                 report.errors.append(f"Unable to read: {rel}")
                 continue
 
-            # Skip kill-claude's own pattern definitions if dogfooding
-            if rel.endswith("kill_claude/patterns.py"):
+            # Only exact copies of generated policy files are exempt.
+            if generated.get(rel) == text:
                 continue
 
             for idx, line in enumerate(text.splitlines(), start=1):
@@ -179,8 +184,6 @@ def scan_repo(
                             ContentMatch(path=rel, line_no=idx, rule=rule_name, snippet=snippet)
                         )
 
-    if include_history and (root / ".git").exists():
-        report.history_hits.extend(scan_git_history(root, errors=report.errors))
 
     return report
 
@@ -191,9 +194,19 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
     if not (root / ".git").exists():
         return hits
 
+    refs = subprocess.run(
+        ["git", "-C", str(root), "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads/claude/"],
+        capture_output=True, text=True, errors="replace", check=False,
+    )
+    if refs.returncode and errors is not None:
+        errors.append("Unable to inspect branch names")
+    for line in refs.stdout.splitlines():
+        sha, _, branch = line.partition(" ")
+        hits.append(HistoryHit(commit=sha[:10], kind="branch", detail=branch))
+
     # 1. Commit messages mentioning Claude co-authorship / generation
     proc = subprocess.run(
-        ["git", "-C", str(root), "log", "--all", *([f"-n{max_commits}"] if max_commits is not None else []), "--format=%H%x1f%B%x1e"],
+        ["git", "-C", str(root), "log", "--all", *([f"-n{max_commits}"] if max_commits is not None else []), "--format=%H%x1f%an%x1f%cn%x1f%B%x1e"],
         capture_output=True,
         text=True,
         errors="replace",
@@ -204,7 +217,12 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
             record = record.strip()
             if not record or "\x1f" not in record:
                 continue
-            sha, msg = record.split("\x1f", 1)
+            fields = record.split("\x1f", 3)
+            if len(fields) != 4:
+                continue
+            sha, author, committer, msg = fields
+            if "claude[bot]" in (author.lower(), committer.lower()):
+                hits.append(HistoryHit(commit=sha[:10], kind="bot_identity", detail="Claude bot identity"))
             m = BANNED_COMMIT_CHECK_RE.search(msg)
             if m:
                 hits.append(HistoryHit(commit=sha[:10], kind="commit_message", detail="Matched prohibited attribution"))
@@ -212,34 +230,40 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
     elif errors is not None:
         errors.append("Unable to inspect Git commit history")
 
+    # Git performs the diff search locally. Return only commit identifiers.
+    content = subprocess.run(
+        ["git", "-C", str(root), "log", "--all", "--format=%H", "--no-ext-diff",
+         "--no-textconv", "--diff-filter=AM", "-G",
+         r"ANTHROPIC_API_KEY|sk-ant-(api|admin|oat)|CLAUDE_CODE_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|api\.anthropic\.com",
+         "--", ":!.kill-claude/*", ":!.githooks/*", ":!.github/workflows/block-anthropic.yml",
+         ":!.gitlab/ci/block-anthropic.yml"],
+        capture_output=True, check=False,
+    )
+    if content.returncode and errors is not None:
+        errors.append("Unable to inspect historical content")
+    for oid in content.stdout.decode("ascii", errors="replace").splitlines():
+        hits.append(HistoryHit(commit=oid[:10], kind="historical_content",
+                               detail="Review historical credential, workflow or endpoint reference"))
+
     # 2. Historical paths matching CLAUDE.md / .claude / .claude-plugin
     proc_p = subprocess.run(
         [
-            "git", "-C", str(root), "log", "--all", "--diff-filter=A",
-            "--name-only", "--format=%H", "--",
+            "git", "-C", str(root), "log", "--all", "--diff-filter=A", "--no-renames",
+            "--name-only", "-z", "--format=%x00%H", "--",
             ":(icase,glob)**/CLAUDE.md", ":(icase,glob)**/CLAUDE.local.md",
             ":(icase,glob)**/.claudeignore", ":(icase,glob)**/.claude/**",
             ":(icase,glob)**/.claude-plugin/**",
         ],
         capture_output=True,
-        text=True,
-        errors="replace",
         check=False,
     )
     if proc_p.returncode == 0:
-        current_sha = ""
-        seen_paths: set[tuple[str, str]] = set()
-        for line in proc_p.stdout.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            if len(s) == 40 and all(c in "0123456789abcdef" for c in s):
-                current_sha = s[:10]
-            elif current_sha and re.search(HISTORY_BANNED_PATH_REGEX, s):
-                key = (current_sha, s)
-                if key not in seen_paths:
-                    seen_paths.add(key)
-                    hits.append(HistoryHit(commit=current_sha, kind="banned_path", detail=s))
+        # With -z and a leading NUL in the format, only commits have a double delimiter.
+        for record in os.fsdecode(proc_p.stdout).removeprefix("\0").split("\0\0"):
+            sha, _, paths = record.partition("\0")
+            for path in paths.removeprefix("\n").split("\0"):
+                if path and re.search(HISTORY_BANNED_PATH_REGEX, path):
+                    hits.append(HistoryHit(commit=sha[:10], kind="banned_path", detail=path))
 
     elif errors is not None:
         errors.append("Unable to inspect Git historical paths")
@@ -260,4 +284,14 @@ def scan_machine(home_override: Path | None = None) -> list[str]:
             candidate = Path(raw)
         if candidate.exists() or candidate.is_symlink():
             found.append(str(candidate))
+    return found + review_only_machine_paths(home)
+
+
+def review_only_machine_paths(home: Path) -> list[str]:
+    """Surface possible alternate profiles without authorizing removal."""
+    found = []
+    for pattern in (".claude-*", ".vscode/extensions/anthropic.claude-code-*"):
+        for path in sorted(home.glob(pattern)):
+            if str(path) not in found:
+                found.append(str(path))
     return found

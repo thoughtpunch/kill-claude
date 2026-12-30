@@ -133,3 +133,44 @@ def test_mcp_args_conflict_keeps_original(tmp_path: Path) -> None:
     assert result.warnings
     assert (tmp_path / ".mcp.json").exists()
     assert not (tmp_path / ".agents" / "mcp_config.json").exists()
+
+
+def test_backup_covers_nested_sources_and_multiple_instruction_links(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    rules = root / ".agents" / "CLAUDE.md"
+    rules.parent.mkdir(parents=True)
+    rules.write_text("Claude Code")
+    for name in ("AGENTS.md", "GEMINI.md"):
+        (rules.parent / name).symlink_to("CLAUDE.md")
+    result = sweep_repo(root, dry_run=False, migrate=False)
+    assert not result.warnings
+    assert not rules.exists()
+    for name in ("AGENTS.md", "GEMINI.md"):
+        assert (rules.parent / name).read_text() == "coding agents"
+    with tarfile.open(result.backup_archive) as archive:
+        assert archive.extractfile(".agents/CLAUDE.md").read() == b"Claude Code"
+        assert archive.getmember(".agents/AGENTS.md").issym()
+
+
+def test_invalid_mcp_and_failed_backup_leave_sources(tmp_path: Path, monkeypatch) -> None:
+    mcp = tmp_path / ".mcp.json"
+    for invalid in [{"args": "--flag"}, {"env": []}, {"headers": "invalid"}]:
+        config = {"url": "https://example.invalid"} if "headers" in invalid else {"command": "demo"}
+        mcp.write_text(json.dumps({"demo": config | invalid}))
+        assert sweep_repo(tmp_path, dry_run=False).warnings
+        assert mcp.exists() and not (tmp_path / ".codex").exists()
+    def fail(*args):
+        raise OSError("full disk")
+    monkeypatch.setattr("kill_claude.sweeper._backup_repo", fail)
+    assert sweep_repo(tmp_path, dry_run=False, force_delete=True).failed
+    assert mcp.exists()
+
+
+def test_machine_link_names_and_review_only_profiles(tmp_path: Path) -> None:
+    (tmp_path / "custom").mkdir()
+    (tmp_path / ".claude").symlink_to("custom")
+    (tmp_path / ".claude-work").mkdir()
+    result = sweep_machine(home_override=tmp_path, dry_run=False)
+    assert (tmp_path / ".claude-work").exists() and result.warnings
+    with tarfile.open(result.backup_archive) as archive:
+        assert archive.getmember(".claude").linkname == "custom"

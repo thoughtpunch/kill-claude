@@ -71,3 +71,50 @@ def test_exact_path_and_attribution_patterns() -> None:
     original = b"Human message\n\n\nCo-Authored-By: Claudette <human@example.com>\n\xff"
     assert callback(original) == original
     assert callback(b"Human message\nCo-Authored-By: Claude <noreply@anthropic.com>\n") == b"Human message\n"
+
+
+@pytest.mark.skipif(not has_git_filter_repo(), reason="git-filter-repo not installed")
+def test_legacy_message_workspace_and_quoted_paths(tmp_path: Path) -> None:
+    from kill_claude.scanner import scan_repo
+
+    repo = tmp_path / "nested"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "i18n.commitEncoding", "ISO-8859-1")
+    _git(repo, "remote", "add", "origin", "https://example.invalid/repo.git")
+    (repo / "keep").write_text("keep")
+    for folder in ["café", "new\nline"]:
+        (repo / folder).mkdir()
+        (repo / folder / "CLAUDE.md").write_text("legacy")
+        _git(repo, "add", ".")
+        subprocess.run(["git", "commit", "-F", "-"], cwd=repo, input=b"caf\xe9\n", check=True, capture_output=True)
+    report = scan_repo(tmp_path)
+    assert len(report.history_hits) == len(report.banned_files) == 2
+    result = rewrite_git_history(repo, dry_run=False)
+    assert result.error is None and result.hits_after == 0
+    assert _git(repo, "remote", "get-url", "origin") == "https://example.invalid/repo.git"
+    assert subprocess.check_output(["git", "cat-file", "commit", "HEAD"], cwd=repo).endswith(b"caf\xe9\n")
+
+
+@pytest.mark.skipif(not has_git_filter_repo(), reason="git-filter-repo not installed")
+def test_lease_works_with_removed_tracking_refs(tmp_path: Path) -> None:
+    import shlex
+
+    repo = tmp_path / "repo"
+    origin = tmp_path / "origin.git"
+    repo.mkdir()
+    _git(tmp_path, "init", "--bare", str(origin))
+    _git(repo, "init", "-b", "main")
+    _git(repo, "remote", "add", "origin", str(origin))
+    (repo / "keep").write_text("content")
+    (repo / "CLAUDE.md").write_text("rules")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+    _git(repo, "push", "-u", "origin", "main")
+    old = _git(repo, "rev-parse", "HEAD")
+    result = rewrite_git_history(repo, dry_run=False)
+    assert not result.error and f"--force-with-lease=refs/heads/main:{old}" in result.force_push_hint
+    subprocess.run(shlex.split(result.force_push_hint), check=True, capture_output=True)
+    assert _git(origin, "rev-parse", "main") == _git(repo, "rev-parse", "HEAD") != old

@@ -44,7 +44,7 @@ def _read_origin_config(repo: Path) -> list[tuple[str, str]]:
     proc = subprocess.run(
         ["git", "-C", str(repo), "config", "--get-regexp", r"^remote\.origin\."],
         capture_output=True,
-        text=True,
+        text=True, errors="surrogateescape",
         check=False,
     )
     if proc.returncode != 0:
@@ -97,7 +97,7 @@ def rewrite_git_history(
         )
         return result
 
-    cmd = ["git-filter-repo", "--force"]
+    cmd = ["git-filter-repo", "--force", "--preserve-commit-encoding", "--preserve-commit-hashes"]
     if strip_paths:
         cmd.extend(["--invert-paths", "--path-regex", HISTORY_BANNED_PATH_REGEX])
     if strip_trailers:
@@ -111,7 +111,7 @@ def rewrite_git_history(
     st = subprocess.run(
         ["git", "-C", str(repo), "status", "--porcelain"],
         capture_output=True,
-        text=True,
+        text=True, errors="surrogateescape",
         check=False,
     )
     if st.returncode != 0 or st.stdout.strip():
@@ -123,16 +123,28 @@ def rewrite_git_history(
 
     # Capture complete origin remote config before git-filter-repo strips it
     origin_entries = _read_origin_config(repo)
+    # Capture local branch tips before filter-repo removes remote tracking refs.
+    # A remote that differs from the original local tip must reject the hint.
+    refs = subprocess.run(
+        ["git", "-C", str(repo), "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"],
+        capture_output=True, text=True, errors="surrogateescape", check=False,
+    )
+    if refs.returncode:
+        result.error = "Cannot capture branch tips for recovery"
+        return result
 
     # Mandatory mirror backup before touching a single git object
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     broot = (backup_root or (repo.parent / ".kill-claude-backups")).resolve()
-    broot.mkdir(parents=True, exist_ok=True)
+    if broot.is_relative_to(repo):
+        result.error = "Choose a mirror location outside the repository"
+        return result
+    broot.mkdir(parents=True, exist_ok=True, mode=0o700)
     mirror_path = broot / f"{repo.name}-{ts}.git"
     bak_proc = subprocess.run(
         ["git", "clone", "--mirror", "--no-hardlinks", str(repo), str(mirror_path)],
         capture_output=True,
-        text=True,
+        text=True, errors="surrogateescape",
         check=False,
     )
     if bak_proc.returncode != 0:
@@ -141,34 +153,41 @@ def rewrite_git_history(
     result.backup_mirror = str(mirror_path)
 
     # Execute git-filter-repo
-    proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        result.error = f"git-filter-repo failed (backup intact at {mirror_path}): {proc.stderr.strip()}"
-        return result
+    try:
+        proc = subprocess.run(cmd, cwd=repo, capture_output=True, check=False)
+        if proc.returncode:
+            detail = proc.stderr.decode(errors="replace").strip()
+            result.error = f"git-filter-repo failed (backup at {mirror_path}): {detail}"
+    except OSError as exc:
+        result.error = f"Rewrite failed (backup at {mirror_path}): {exc}"
 
-    # Restore complete origin remote config (URL, pushurl, refspecs) and verify
+    # The filter can remove origin before failing. Restore only missing entries.
+    remaining = _read_origin_config(repo)
+    for key, value in origin_entries:
+        if (key, value) in remaining:
+            remaining.remove((key, value))
+            continue
+        restored = subprocess.run(["git", "-C", str(repo), "config", "--add", key, value],
+                                  capture_output=True, check=False)
+        if restored.returncode:
+            result.error = f"{result.error or ''} Failed to restore {key}. Backup at {mirror_path}"
+            return result
+    if result.error:
+        return result
     if origin_entries:
-        restore_failed = False
-        for key, val in origin_entries:
-            rc = subprocess.run(
-                ["git", "-C", str(repo), "config", "--add", key, val],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if rc.returncode != 0:
-                restore_failed = True
-                result.error = f"History rewritten, but restoring {key} failed: {rc.stderr.strip()}"
-                break
-        if not restore_failed:
-            qrepo = shlex.quote(str(repo))
-            result.force_push_hint = (
-                f"git -C {qrepo} push --force-with-lease --all origin && "
-                f"git -C {qrepo} push --force --tags origin"
-            )
+        qrepo = shlex.quote(str(repo))
+        hints = []
+        for line in refs.stdout.splitlines():
+            oid, ref = line.split(" ", 1)
+            if ref.lower().startswith("refs/heads/claude/"):
+                continue
+            lease = shlex.quote(f"--force-with-lease={ref}:{oid}")
+            hints.append(f"git -C {qrepo} push {lease} origin {shlex.quote(ref)}")
+        result.force_push_hint = "\n".join(hints) or None
 
     result.hits_after = len(scan_git_history(repo, errors=errors))
+    if errors or result.hits_after:
+        result.force_push_hint = None
     if errors:
         result.error = "; ".join(errors)
-        result.force_push_hint = None
     return result
