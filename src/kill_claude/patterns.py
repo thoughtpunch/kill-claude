@@ -1,0 +1,92 @@
+"""Canonical Claude/Anthropic detection patterns across repos, history, and machines."""
+
+from __future__ import annotations
+
+import re
+
+# Repository config files and directories owned by Claude Code / Anthropic plugins
+BANNED_FILENAMES: frozenset[str] = frozenset({
+    "claude.md",
+    "claude.local.md",
+    ".claudeignore",
+})
+
+BANNED_DIRNAMES: frozenset[str] = frozenset({
+    ".claude",
+    ".claude-plugin",
+})
+
+# Directories pruned during workspace scanning
+PRUNE_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    "target",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "vendor",
+    "Pods",
+    "DerivedData",
+    ".gradle",
+    "bin",
+    "obj",
+})
+
+# Regex patterns matched in source files / manifests / workflows
+BANNED_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("anthropic_api_key", re.compile(r"\bsk-ant-(?:api|admin|oat)[A-Za-z0-9_-]{10,}")),
+    ("anthropic_env_var", re.compile(r"\bANTHROPIC_API_KEY\b|\bCLAUDE_CODE_[A-Z0-9_]+\b")),
+    ("anthropic_js_sdk", re.compile(r"""['"]@anthropic-ai/[a-z0-9._-]+['"]|['"]@ai-sdk/anthropic['"]|['"]@langchain/anthropic['"]""")),
+    ("anthropic_py_sdk", re.compile(r"(?:^|\s)(?:import|from)\s+(?:anthropic|claude_agent_sdk|langchain_anthropic)\b")),
+    ("anthropic_go_sdk", re.compile(r"github\.com/anthropics/anthropic-sdk-go")),
+    ("anthropic_bedrock_model", re.compile(r"\banthropic\.claude-[a-z0-9._-]+")),
+    ("anthropic_gh_action", re.compile(r"anthropics/claude-code-action|anthropics/claude-code-base-action")),
+    ("claude_plugin_marketplace", re.compile(r"claude-plugins-official|anthropics/claude-plugins")),
+)
+
+# Commit message patterns stripped during history rewrites & blocked by commit-msg hook
+BANNED_COMMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?im)^\s*Co-Authored-By:\s*Claude[^\n]*\n?"),
+    re.compile(r"(?im)^\s*Co-Authored-By:[^\n]*noreply@anthropic\.com[^\n]*\n?"),
+    re.compile(r"(?im)^\s*(?:🤖\s*)?Generated with \[?Claude Code\]?[^\n]*\n?"),
+    re.compile(r"(?im)^\s*Claude-Session-Id:[^\n]*\n?"),
+)
+
+BANNED_COMMIT_CHECK_RE = re.compile(
+    r"(?i)(co-authored-by:\s*claude|noreply@anthropic\.com|generated with \[?claude code\]?|claude-code@anthropic\.com)"
+)
+
+# Machine-level Claude/Anthropic traces (macOS & Linux)
+MACHINE_TRACE_PATHS: tuple[str, ...] = (
+    "~/.claude",
+    "~/.claude.json",
+    "~/.claude.json.backup",
+    "~/.config/claude",
+    "~/.config/Claude",
+    "~/.cache/claude-cli-nodejs",
+    "~/.local/share/claude",
+    "~/Library/Application Support/Claude",
+    "~/Library/Caches/com.anthropic.claudefordesktop",
+    "~/Library/Caches/com.anthropic.claudefordesktop.ShipIt",
+    "~/Library/Preferences/com.anthropic.claudefordesktop.plist",
+    "~/Library/Saved Application State/com.anthropic.claudefordesktop.savedState",
+    "/Applications/Claude.app",
+)
+
+# History paths purged by git-filter-repo
+HISTORY_BANNED_PATHS: tuple[str, ...] = (
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    ".claude",
+    ".claude-plugin",
+    ".claudeignore",
+)

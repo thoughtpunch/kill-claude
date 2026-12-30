@@ -1,0 +1,239 @@
+"""Read-only scanners for repos, git history, and local machine traces."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from kill_claude.patterns import (
+    BANNED_COMMIT_CHECK_RE,
+    BANNED_CONTENT_PATTERNS,
+    BANNED_DIRNAMES,
+    BANNED_FILENAMES,
+    MACHINE_TRACE_PATHS,
+    PRUNE_DIRS,
+)
+
+
+@dataclass
+class ContentMatch:
+    path: str
+    line_no: int
+    rule: str
+    snippet: str
+
+
+@dataclass
+class HistoryHit:
+    commit: str
+    kind: str  # "commit_message" | "banned_path"
+    detail: str
+
+
+@dataclass
+class ScanReport:
+    root: Path
+    banned_files: list[str] = field(default_factory=list)
+    banned_dirs: list[str] = field(default_factory=list)
+    mcp_files: list[str] = field(default_factory=list)
+    reverse_symlinks: list[str] = field(default_factory=list)
+    content_matches: list[ContentMatch] = field(default_factory=list)
+    history_hits: list[HistoryHit] = field(default_factory=list)
+    machine_traces: list[str] = field(default_factory=list)
+
+    @property
+    def is_clean(self) -> bool:
+        return not (
+            self.banned_files
+            or self.banned_dirs
+            or self.mcp_files
+            or self.content_matches
+            or self.history_hits
+            or self.machine_traces
+        )
+
+    @property
+    def total_findings(self) -> int:
+        return (
+            len(self.banned_files)
+            + len(self.banned_dirs)
+            + len(self.mcp_files)
+            + len(self.content_matches)
+            + len(self.history_hits)
+            + len(self.machine_traces)
+        )
+
+
+TEXT_EXTENSIONS: frozenset[str] = frozenset({
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte",
+    ".go", ".rs", ".java", ".kt", ".kts", ".cs", ".fs", ".rb", ".php",
+    ".swift", ".ex", ".exs", ".c", ".cc", ".cpp", ".h", ".hpp", ".dart",
+    ".sh", ".bash", ".zsh", ".tf", ".tfvars", ".hcl", ".yml", ".yaml",
+    ".json", ".toml", ".xml", ".gradle", ".props", ".csproj", ".gemspec",
+    ".md", ".txt", ".env", ".example", ".dockerfile",
+})
+
+TEXT_FILENAMES: frozenset[str] = frozenset({
+    "dockerfile", "makefile", "gemfile", "rakefile", "cmakelists.txt",
+    "package.json", "pyproject.toml", "cargo.toml", "go.mod", "pom.xml",
+    "composer.json", "pubspec.yaml", "mix.exs", "package.swift",
+})
+
+
+def _is_scannable_text(path: Path) -> bool:
+    name_l = path.name.lower()
+    if name_l in TEXT_FILENAMES:
+        return True
+    if path.suffix.lower() in TEXT_EXTENSIONS:
+        return True
+    return False
+
+
+def scan_repo(
+    root: Path,
+    *,
+    include_history: bool = True,
+    max_file_bytes: int = 512_000,
+) -> ScanReport:
+    """Scan a repository directory (read-only) for Claude/Anthropic traces."""
+    root = root.resolve()
+    report = ScanReport(root=root)
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        p = Path(dirpath)
+        # Do not descend into nested git repos unless scanning root itself
+        if p != root and (p / ".git").exists():
+            dirnames[:] = []
+            continue
+
+        # Record banned directories before pruning them
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in PRUNE_DIRS:
+                continue
+            if d in BANNED_DIRNAMES:
+                report.banned_dirs.append(str((p / d).relative_to(root)))
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            fpath = p / fname
+            rel = str(fpath.relative_to(root))
+            fl = fname.lower()
+
+            if fl == "agents.md" and fpath.is_symlink():
+                tgt = os.readlink(fpath)
+                if "claude" in tgt.lower():
+                    report.reverse_symlinks.append(f"{rel} -> {tgt}")
+
+            if fl in BANNED_FILENAMES:
+                report.banned_files.append(rel)
+                continue
+
+            if fl == ".mcp.json":
+                report.mcp_files.append(rel)
+                continue
+
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+
+            if not _is_scannable_text(fpath):
+                continue
+
+            try:
+                if fpath.stat().st_size > max_file_bytes:
+                    continue
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+
+            # Skip kill-claude's own pattern definitions if dogfooding
+            if rel.endswith("kill_claude/patterns.py"):
+                continue
+
+            for idx, line in enumerate(text.splitlines(), start=1):
+                for rule_name, regex in BANNED_CONTENT_PATTERNS:
+                    if regex.search(line):
+                        snippet = line.strip()[:120]
+                        if rule_name == "anthropic_api_key":
+                            snippet = "<REDACTED sk-ant-...>"
+                        report.content_matches.append(
+                            ContentMatch(path=rel, line_no=idx, rule=rule_name, snippet=snippet)
+                        )
+
+    if include_history and (root / ".git").exists():
+        report.history_hits.extend(scan_git_history(root))
+
+    return report
+
+
+def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
+    """Inspect git history for Claude commit trailers and historical banned paths."""
+    hits: list[HistoryHit] = []
+    if not (root / ".git").exists():
+        return hits
+
+    # 1. Commit messages mentioning Claude co-authorship / generation
+    proc = subprocess.run(
+        ["git", "-C", str(root), "log", "--all", f"-n{max_commits}", "--format=%H%x1f%B%x1e"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        for record in proc.stdout.split("\x1e"):
+            record = record.strip()
+            if not record or "\x1f" not in record:
+                continue
+            sha, msg = record.split("\x1f", 1)
+            m = BANNED_COMMIT_CHECK_RE.search(msg)
+            if m:
+                hits.append(HistoryHit(commit=sha[:10], kind="commit_message", detail=m.group(0)))
+
+    # 2. Historical paths matching CLAUDE.md / .claude / .claude-plugin
+    proc_p = subprocess.run(
+        [
+            "git", "-C", str(root), "log", "--all", "--diff-filter=A",
+            "--name-only", "--format=%H", "--",
+            "*CLAUDE.md", "*CLAUDE.local.md", "*.claude*", "*.claude-plugin*",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc_p.returncode == 0:
+        current_sha = ""
+        seen_paths: set[tuple[str, str]] = set()
+        for line in proc_p.stdout.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if len(s) == 40 and all(c in "0123456789abcdef" for c in s):
+                current_sha = s[:10]
+            elif current_sha:
+                key = (current_sha, s)
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    hits.append(HistoryHit(commit=current_sha, kind="banned_path", detail=s))
+
+    return hits
+
+
+def scan_machine(home_override: Path | None = None) -> list[str]:
+    """Scan local machine paths for Claude/Anthropic state and desktop apps."""
+    home = (home_override or Path.home()).resolve()
+    found: list[str] = []
+    for raw in MACHINE_TRACE_PATHS:
+        if raw.startswith("~/"):
+            candidate = home / raw[2:]
+        else:
+            # Skip /Applications when running in a synthetic home_override sandbox
+            if home_override is not None:
+                continue
+            candidate = Path(raw)
+        if candidate.exists() or candidate.is_symlink():
+            found.append(str(candidate))
+    return found

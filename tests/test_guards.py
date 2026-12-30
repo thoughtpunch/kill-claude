@@ -1,0 +1,83 @@
+"""Tests for Top-20 language/framework guards and live git hook execution."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tomllib
+from pathlib import Path
+
+from kill_claude.guards.registry import TOP_20_STACKS, detect_stacks, install_guards
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True, text=True)
+
+
+def test_top_20_stacks_registry_complete() -> None:
+    assert len(TOP_20_STACKS) == 20
+    ids = [s.id for s in TOP_20_STACKS]
+    assert len(set(ids)) == 20
+
+
+def test_detect_stacks_and_install_all_20(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('dependencies = ["fastapi"]\n')
+    (tmp_path / "package.json").write_text('{"dependencies": {"react": "19.0.0"}}\n')
+    (tmp_path / "tsconfig.json").write_text("{}\n")
+    (tmp_path / "go.mod").write_text("module example.com/app\n")
+    (tmp_path / "Cargo.toml").write_text('[package]\nname = "app"\n')
+
+    detected = set(detect_stacks(tmp_path))
+    assert {"python", "fastapi", "javascript", "typescript", "react-nextjs", "go", "rust"} <= detected
+
+    res = install_guards(tmp_path, all_stacks=True, dry_run=False, activate_githooks=False)
+    assert len(res.stacks_selected) == 20
+    # Validate structured generated files parse cleanly
+    json.loads((tmp_path / ".kill-claude" / "biome.no-anthropic.json").read_text())
+    json.loads((tmp_path / ".kill-claude" / "composer.no-anthropic.json").read_text())
+    tomllib.loads((tmp_path / ".kill-claude" / "ruff-ban-anthropic.toml").read_text())
+    tomllib.loads((tmp_path / ".kill-claude" / "deny.no-anthropic.toml").read_text())
+
+
+def test_git_hooks_actually_block_claude_commits(tmp_path: Path) -> None:
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.name", "Test Dev")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+
+    install_guards(tmp_path, stack_ids=["python"], dry_run=False, activate_githooks=True)
+
+    # 1. Clean commit succeeds
+    (tmp_path / "main.py").write_text("print('hello')\n")
+    _git(tmp_path, "add", "main.py")
+    ok = _git(tmp_path, "commit", "-m", "feat: clean commit", check=False)
+    assert ok.returncode == 0, ok.stderr
+
+    # 2. Staging CLAUDE.md is BLOCKED by pre-commit hook
+    (tmp_path / "CLAUDE.md").write_text("# forbidden\n")
+    _git(tmp_path, "add", "CLAUDE.md")
+    blocked_file = _git(tmp_path, "commit", "-m", "chore: add file", check=False)
+    assert blocked_file.returncode != 0
+    assert "BLOCKED by kill-claude" in blocked_file.stderr
+    _git(tmp_path, "reset", "HEAD", "CLAUDE.md")
+    (tmp_path / "CLAUDE.md").unlink()
+
+    # 3. Staging Anthropic SDK import is BLOCKED by pre-commit hook
+    (tmp_path / "sdk.ts").write_text('import Anthropic from "@anthropic-ai/sdk";\n')
+    _git(tmp_path, "add", "sdk.ts")
+    blocked_sdk = _git(tmp_path, "commit", "-m", "feat: add sdk", check=False)
+    assert blocked_sdk.returncode != 0
+    _git(tmp_path, "reset", "HEAD", "sdk.ts")
+    (tmp_path / "sdk.ts").unlink()
+
+    # 4. Commit message with Co-Authored-By: Claude is BLOCKED by commit-msg hook
+    (tmp_path / "main.py").write_text("print('updated')\n")
+    _git(tmp_path, "add", "main.py")
+    blocked_msg = _git(
+        tmp_path,
+        "commit",
+        "-m",
+        "feat: update\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+        check=False,
+    )
+    assert blocked_msg.returncode != 0
+    assert "BLOCKED by kill-claude" in blocked_msg.stderr

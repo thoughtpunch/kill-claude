@@ -1,0 +1,27 @@
+name: Block Anthropic & Claude
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  block-anthropic:
+    name: Dogfood No-Claude Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify zero Claude config files or trailers
+        run: |
+          set -euo pipefail
+          BANNED=$(git ls-files | grep -iE '(^|/)(CLAUDE\.md|CLAUDE\.local\.md|\.claudeignore|\.claude/|\.claude-plugin/)' || true)
+          if [ -n "$BANNED" ]; then
+            echo "::error::Banned Claude files detected: $BANNED"
+            exit 1
+          fi
+          BAD_COMMITS=$(git log --all --format="%H %B" | grep -iE '(co-authored-by:[[:space:]]*claude|noreply@anthropic\.com|generated with \[?claude code\]?)' || true)
+          if [ -n "$BAD_COMMITS" ]; then
+            echo "::error::Banned Claude commit trailers detected."
+            exit 1
+          fi
