@@ -83,3 +83,53 @@ def test_sweep_machine_detaches_codex_symlink_and_archives(tmp_path: Path) -> No
     with tarfile.open(res.backup_archive, "r:gz") as tar:
         names = tar.getnames()
         assert ".claude.json" in names
+
+
+def test_repository_backup_and_unmigrated_files(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "CLAUDE.md").write_text("Project guidance")
+    (repo / "CLAUDE.local.md").write_text("Private guidance")
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    (repo / ".claude" / "skills" / "notes.txt").write_text("Keep me")
+    (repo / ".claude" / "skills" / ".hidden").write_text("Keep me too")
+    (repo / ".claude-plugin").mkdir()
+    (repo / ".claude-plugin" / "unmigrated.json").write_text("{}")
+    result = sweep_repo(repo, dry_run=False)
+    assert result.backup_archive
+    archive = Path(result.backup_archive)
+    assert archive.stat().st_mode & 0o777 == 0o600
+    with tarfile.open(archive) as tar:
+        assert tar.extractfile("CLAUDE.md").read() == b"Project guidance"
+        assert tar.extractfile("CLAUDE.local.md").read() == b"Private guidance"
+    assert not (repo / "CLAUDE.md").exists()
+    assert (repo / "CLAUDE.local.md").exists()
+    assert (repo / ".claude" / "skills" / "notes.txt").exists()
+    assert (repo / ".claude" / "skills" / ".hidden").exists()
+    assert (repo / ".claude-plugin" / "unmigrated.json").exists()
+
+
+def test_source_symlinks_are_not_copied(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    confidential = tmp_path / "private.txt"
+    confidential.write_text("private")
+    (repo / "CLAUDE.md").symlink_to(confidential)
+    skill = repo / ".claude" / "skills" / "demo"
+    skill.mkdir(parents=True)
+    (skill / "private.txt").symlink_to(confidential)
+    result = sweep_repo(repo, dry_run=False)
+    assert result.warnings
+    assert (repo / "CLAUDE.md").is_symlink()
+    assert not (repo / "AGENTS.md").exists()
+    assert not (repo / ".agents" / "skills" / "demo").exists()
+
+
+def test_mcp_args_conflict_keeps_original(tmp_path: Path) -> None:
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex" / "config.toml").write_text('[mcp_servers.demo]\ncommand = "cmd"\nargs = ["first"]\n')
+    (tmp_path / ".mcp.json").write_text('{"mcpServers":{"demo":{"command":"cmd","args":["second"]}}}')
+    result = sweep_repo(tmp_path, dry_run=False)
+    assert result.warnings
+    assert (tmp_path / ".mcp.json").exists()
+    assert not (tmp_path / ".agents" / "mcp_config.json").exists()

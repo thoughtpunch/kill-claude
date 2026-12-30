@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tarfile
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,12 +42,58 @@ def _ensure_safe_dest(dest: Path, root: Path) -> None:
         raise ValueError(f"Refusing to write outside target root: {dest}")
 
 
+def _safe_source(path: Path, root: Path) -> None:
+    """Reject symlinks and special filesystem entries before reading or copying."""
+    _ensure_safe_dest(path, root)
+    if not path.is_file() and not path.is_dir():
+        raise ValueError(f"Unsupported source entry: {path.relative_to(root)}")
+    if path.is_dir():
+        for child in path.iterdir():
+            _safe_source(child, root)
+
+
+def _backup_repo(root: Path) -> str | None:
+    """Archive affected source/destination entries, including ignored and untracked files."""
+    candidates: set[Path] = set()
+    for dirpath, dirs, files in os.walk(root):
+        parent = Path(dirpath)
+        if parent != root and (parent / ".git").exists():
+            dirs[:] = []
+            continue
+        banned_dirs = [d for d in dirs if d.lower() in BANNED_DIRNAMES]
+        banned_files = [f for f in files if f.lower() in BANNED_FILENAMES or f.lower() == ".mcp.json"]
+        if banned_dirs or banned_files or any(f.lower() == "agents.md" and (parent / f).is_symlink() for f in files):
+            candidates.update(parent / n for n in banned_dirs + banned_files)
+            for n in files + dirs:
+                if n.lower() in {"agents.md", ".agents", ".codex", ".codex-plugin", "plugin.json"}:
+                    candidates.add(parent / n)
+        dirs[:] = [d for d in dirs if d not in PRUNE_DIRS and d not in banned_dirs
+                   and d not in {".agents", ".codex", ".codex-plugin"}]
+    if not candidates:
+        return None
+    # Private, unique sibling directory; never write archive into the target repo.
+    backup_dir = Path(tempfile.mkdtemp(prefix=f".{root.name}-kill-claude-", dir=root.parent))
+    archive = backup_dir / "repository-backup.tar.gz"
+    with archive.open("xb") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        with tarfile.open(fileobj=handle, mode="w:gz", dereference=False) as tar:
+            for path in sorted(candidates):
+                tar.add(path, arcname=str(path.relative_to(root)))
+    # Confirm the archive contains each entry before changing anything.
+    with tarfile.open(archive, "r:gz") as tar:
+        members = set(tar.getnames())
+        for path in candidates:
+            if str(path.relative_to(root)) not in members:
+                raise OSError("Repository backup missing an expected entry")
+    return str(archive)
+
+
 def _toml_str(value: str) -> str:
     return json.dumps(value)
 
 
 def _format_codex_mcp_block(name: str, cfg: dict) -> str:
-    key = f'"{name}"' if not re.match(r"^[A-Za-z0-9_-]+$", name) else name
+    key = _toml_str(name) if not re.match(r"^[A-Za-z0-9_-]+$", name) else name
     lines = [f"[mcp_servers.{key}]"]
     url = cfg.get("url") or cfg.get("serverUrl")
     if url:
@@ -91,6 +138,7 @@ def _convert_command_to_skill(
         return False, f"Conflict: destination skill already exists ({skill_md.relative_to(root)})"
 
     _ensure_safe_dest(skill_md, root)
+    _safe_source(cmd_file, root)
     raw = cmd_file.read_text(encoding="utf-8", errors="replace")
     desc = None
     body = raw
@@ -119,6 +167,7 @@ def _convert_command_to_skill(
 def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResult) -> bool:
     """Port .mcp.json to .agents/mcp_config.json and .codex/config.toml. Returns True on success."""
     try:
+        _safe_source(mcp_file, root)
         raw = json.loads(mcp_file.read_text(encoding="utf-8"))
     except Exception as exc:
         result.warnings.append(f"Invalid JSON in {mcp_file.relative_to(root)} (kept source): {exc}")
@@ -128,6 +177,9 @@ def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResul
         result.warnings.append(f"Invalid root type in {mcp_file.relative_to(root)} (kept source)")
         return False
 
+    if "mcpServers" in raw and set(raw) != {"mcpServers"}:
+        result.warnings.append(f"Unsupported top-level MCP settings in {mcp_file.relative_to(root)} (kept source)")
+        return False
     servers = raw.get("mcpServers", raw) if "mcpServers" in raw else raw
     if not isinstance(servers, dict):
         result.warnings.append(f"Invalid mcpServers structure in {mcp_file.relative_to(root)} (kept source)")
@@ -151,6 +203,8 @@ def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResul
             if not isinstance(ag_data, dict):
                 raise ValueError("root is not a JSON object")
             ag_data.setdefault("mcpServers", {})
+            if not isinstance(ag_data["mcpServers"], dict):
+                raise ValueError("mcpServers is not an object")
         except Exception as exc:
             result.warnings.append(f"Existing {ag_path.relative_to(root)} is invalid JSON (kept source): {exc}")
             return False
@@ -159,6 +213,14 @@ def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResul
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
             result.warnings.append(f"Non-object MCP entry '{name}' in {mcp_file.relative_to(root)} (kept source)")
+            return False
+        url_fields = {"url", "serverUrl", "headers", "type"}
+        command_fields = {"command", "args", "env", "type"}
+        remote = bool(cfg.get("url") or cfg.get("serverUrl"))
+        allowed_fields = url_fields if remote else command_fields
+        valid_transport = cfg.get("type") in (None, "http", "streamable-http") if remote else cfg.get("type") in (None, "stdio")
+        if set(cfg) - allowed_fields or not valid_transport or (cfg.get("url") and cfg.get("serverUrl") and cfg["url"] != cfg["serverUrl"]):
+            result.warnings.append(f"Unsupported MCP settings for '{name}' (kept source)")
             return False
         entry: dict = {}
         url = cfg.get("url") or cfg.get("serverUrl")
@@ -194,18 +256,18 @@ def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResul
             return False
     existing_cx_servers = existing_parsed.get("mcp_servers", {}) if isinstance(existing_parsed, dict) else {}
 
+    if not isinstance(existing_cx_servers, dict):
+        result.warnings.append("Invalid existing Codex MCP servers object (kept source)")
+        return False
+
     new_toml = existing
     appended = False
     for name, cfg in servers.items():
         if name in existing_cx_servers:
-            # Check basic URL/command conflict
+            # Compare the complete emitted entry, not only its command/URL.
             prev = existing_cx_servers[name]
-            src_url = cfg.get("url") or cfg.get("serverUrl")
-            src_cmd = cfg.get("command")
-            if isinstance(prev, dict) and (
-                (src_url and prev.get("url") != src_url)
-                or (src_cmd and prev.get("command") != src_cmd)
-            ):
+            expected = tomllib.loads(_format_codex_mcp_block(name, cfg))["mcp_servers"][name]
+            if prev != expected:
                 result.warnings.append(
                     f"Conflicting Codex MCP server '{name}' in {cx_path.relative_to(root)} (kept .mcp.json)"
                 )
@@ -222,6 +284,9 @@ def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResul
         tomllib.loads(new_toml)
     except Exception as exc:
         result.warnings.append(f"Generated invalid TOML for {cx_path.relative_to(root)} (kept source): {exc}")
+        return False
+
+    if had_conflict:
         return False
 
     if not dry_run:
@@ -247,6 +312,15 @@ def sweep_repo(
     """Migrate Claude configs to AGENTS.md/.agents/.codex (optional) and remove Claude traces."""
     root = root.resolve()
     result = SweepResult(root=root, dry_run=dry_run)
+    if not root.is_dir():
+        result.warnings.append("Sweep root is not a directory")
+        return result
+    if not dry_run:
+        try:
+            result.backup_archive = _backup_repo(root)
+        except (OSError, tarfile.TarError) as exc:
+            result.warnings.append(f"Backup failed; no changes made: {exc}")
+            return result
 
     for dirpath, dirnames, filenames in os.walk(root):
         p = Path(dirpath)
@@ -260,7 +334,7 @@ def sweep_repo(
 
         # STEP 1 (BEFORE removing .claude/ or CLAUDE.md): Rescue reverse symlink AGENTS.md -> *claude*
         rescued_paths: set[Path] = set()
-        if agents_md and agents_md.is_symlink():
+        if migrate and agents_md and agents_md.is_symlink():
             raw_tgt = os.readlink(agents_md)
             resolved_tgt = (agents_md.parent / raw_tgt).resolve()
             if "claude" in raw_tgt.lower():
@@ -284,14 +358,18 @@ def sweep_repo(
 
         # STEP 2: Migrate CLAUDE.md -> AGENTS.md
         claude_md_migrated_ok = True
-        if claude_md and migrate:
-            target_agents = p / "AGENTS.md"
+        if claude_md and migrate and claude_md.resolve() not in rescued_paths:
+            target_agents = agents_md or p / "AGENTS.md"
             try:
-                if target_agents.is_symlink() and not dry_run:
+                if target_agents.is_symlink():
                     raise ValueError(f"Refusing to write through symlinked {target_agents.relative_to(root)}")
                 if not target_agents.is_symlink():
                     _ensure_safe_dest(target_agents, root)
-                if not target_agents.exists():
+                if claude_md.is_symlink():
+                    if not target_agents.is_file() or claude_md.resolve() != target_agents.resolve():
+                        raise ValueError("Source instruction symlink requires manual review")
+                elif not target_agents.exists():
+                    _safe_source(claude_md, root)
                     content = _neutralize_markdown(claude_md.read_text(encoding="utf-8", errors="replace"))
                     if not dry_run:
                         target_agents.write_text(content, encoding="utf-8")
@@ -299,8 +377,8 @@ def sweep_repo(
                 elif not claude_md.is_symlink() and not target_agents.is_symlink():
                     ct = claude_md.read_text(encoding="utf-8", errors="replace").strip()
                     at = target_agents.read_text(encoding="utf-8", errors="replace").strip()
-                    is_ptr = len(ct) < 450 and "AGENTS.md" in ct
-                    if ct and ct != at and not is_ptr:
+                    is_ptr = ct in {"@AGENTS.md", "AGENTS.md", "@./AGENTS.md"}
+                    if ct and _neutralize_markdown(ct) != at and not is_ptr:
                         merged = at + "\n\n<!-- Migrated from CLAUDE.md -->\n\n" + _neutralize_markdown(ct) + "\n"
                         if not dry_run:
                             target_agents.write_text(merged, encoding="utf-8")
@@ -329,9 +407,18 @@ def sweep_repo(
                 continue
             full_d = p / d
             rel_d = str(full_d.relative_to(root))
-            if d in BANNED_DIRNAMES:
+            if d.lower() in BANNED_DIRNAMES:
                 dir_ok = True
-                if migrate and d == ".claude":
+                if migrate and full_d.is_symlink():
+                    result.warnings.append(f"Source symlink {rel_d} requires manual review (kept source)")
+                    dir_ok = False
+                    if not force_delete:
+                        continue
+                    if not dry_run:
+                        full_d.unlink()
+                    result.removed.append(rel_d + "/")
+                    continue
+                if migrate and d.lower() == ".claude":
                     # Any entry outside skills/, commands/, and already-rescued symlink targets is unmigrated
                     handled_top = {"skills", "commands", ".DS_Store"}
                     for entry in sorted(full_d.iterdir()):
@@ -342,10 +429,15 @@ def sweep_repo(
                             dir_ok = False
 
                     sdir = full_d / "skills"
-                    if sdir.exists() and sdir.is_dir():
+                    if sdir.is_symlink() or (sdir.exists() and not sdir.is_dir()):
+                        result.warnings.append(f"Unsupported skills directory {rel_d}/skills (kept source)")
+                        dir_ok = False
+                    elif sdir.is_dir():
                         dest_skills = p / ".agents" / "skills"
                         for item in sorted(sdir.iterdir()):
                             if item.name.startswith("."):
+                                result.warnings.append(f"Hidden entry requires manual review: {item.relative_to(root)}")
+                                dir_ok = False
                                 continue
                             target = dest_skills / item.name
                             if target.exists():
@@ -355,27 +447,37 @@ def sweep_repo(
                                 dir_ok = False
                                 continue
                             try:
-                                _ensure_safe_dest(target, root)
-                                if not dry_run:
-                                    dest_skills.mkdir(parents=True, exist_ok=True)
-                                    if item.is_dir():
-                                        shutil.copytree(item, target, symlinks=False)
-                                    elif item.suffix == ".md":
-                                        ok, detail = _convert_command_to_skill(item, dest_skills, root, dry_run=False)
-                                        if not ok:
-                                            result.warnings.append(detail)
-                                            dir_ok = False
-                                            continue
-                                result.migrated.append(f"{rel_d}/skills/{item.name} -> .agents/skills/{item.name}")
+                                _safe_source(item, root)
+                                if item.is_dir():
+                                    _ensure_safe_dest(target, root)
+                                    if not dry_run:
+                                        dest_skills.mkdir(parents=True, exist_ok=True)
+                                        shutil.copytree(item, target, symlinks=True)
+                                    result.migrated.append(f"{item.relative_to(root)} -> {target.relative_to(root)}")
+                                elif item.suffix == ".md":
+                                    ok, detail = _convert_command_to_skill(item, dest_skills, root, dry_run=dry_run)
+                                    if ok:
+                                        result.migrated.append(f"{item.relative_to(root)} -> {detail}")
+                                    else:
+                                        result.warnings.append(detail)
+                                        dir_ok = False
+                                else:
+                                    result.warnings.append(f"Unmigrated skill file: {item.relative_to(root)}")
+                                    dir_ok = False
                             except Exception as exc:
                                 result.warnings.append(f"Skill copy failed for {item.name}: {exc}")
                                 dir_ok = False
 
                     cdir = full_d / "commands"
-                    if cdir.exists() and cdir.is_dir():
+                    if cdir.is_symlink() or (cdir.exists() and not cdir.is_dir()):
+                        result.warnings.append(f"Unsupported commands directory {rel_d}/commands (kept source)")
+                        dir_ok = False
+                    elif cdir.is_dir():
                         dest_skills = p / ".agents" / "skills"
                         for item in sorted(cdir.iterdir()):
                             if item.name.startswith("."):
+                                result.warnings.append(f"Hidden entry requires manual review: {item.relative_to(root)}")
+                                dir_ok = False
                                 continue
                             if item.is_dir():
                                 result.warnings.append(
@@ -400,13 +502,24 @@ def sweep_repo(
                                 )
                                 dir_ok = False
 
-                if migrate and d == ".claude-plugin" and (full_d / "plugin.json").exists():
+                if migrate and d.lower() == ".claude-plugin":
                     try:
-                        pdata = json.loads((full_d / "plugin.json").read_text(encoding="utf-8"))
+                        manifest = full_d / "plugin.json"
+                        _safe_source(manifest, root)
+                        if any(entry != manifest for entry in full_d.iterdir()):
+                            raise ValueError("Additional plugin files require manual review")
+                        pdata = json.loads(manifest.read_text(encoding="utf-8"))
+                        if not isinstance(pdata, dict):
+                            raise ValueError("Plugin manifest must be an object")
                         ag_p = p / "plugin.json"
                         cx_p = p / ".codex-plugin" / "plugin.json"
                         _ensure_safe_dest(ag_p, root)
                         _ensure_safe_dest(cx_p, root)
+                        ag_expected = {"name": pdata.get("name", p.name)}
+                        if ag_p.exists() and json.loads(ag_p.read_text()) != ag_expected:
+                            raise ValueError("Conflicting existing plugin.json")
+                        if cx_p.exists() and json.loads(cx_p.read_text()) != pdata:
+                            raise ValueError("Conflicting existing Codex plugin.json")
                         if not ag_p.exists():
                             if not dry_run:
                                 ag_p.write_text(json.dumps({"name": pdata.get("name", p.name)}, indent=2) + "\n")
@@ -437,6 +550,9 @@ def sweep_repo(
                 if fname.lower() == "claude.md" and not claude_md_migrated_ok and not force_delete:
                     continue
                 fpath = p / fname
+                if migrate and fname.lower() in {"claude.local.md", ".claudeignore"} and not force_delete:
+                    result.warnings.append(f"No safe portable equivalent for {fpath.relative_to(root)} (kept source)")
+                    continue
                 if not dry_run:
                     fpath.unlink()
                 result.removed.append(str(fpath.relative_to(root)))

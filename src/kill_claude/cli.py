@@ -102,9 +102,13 @@ def sweep(
     """Migrate to vendor-neutral AGENTS.md and remove all Claude/Anthropic traces."""
     dry_run = not apply
     mode = "DRY-RUN" if dry_run else "APPLIED"
+    has_warnings = False
     if not machine_only:
         res = sweep_repo(path, migrate=not no_migrate, dry_run=dry_run, force_delete=force_delete)
         console.print(f"[bold cyan]Repo sweep ({mode}):[/bold cyan] {res.root}")
+        if res.backup_archive:
+            console.print(f"  Backup: {res.backup_archive}")
+        has_warnings |= bool(res.warnings)
         for m in res.migrated:
             console.print(f"  [green]MIGRATE[/green] {m}")
         for r in res.removed:
@@ -115,6 +119,7 @@ def sweep(
     if machine or machine_only:
         mres = sweep_machine(dry_run=dry_run, include_apps=include_apps)
         console.print(f"[bold cyan]Machine sweep ({mode}):[/bold cyan] backup={mres.backup_archive}")
+        has_warnings |= bool(mres.warnings)
         for m in mres.migrated:
             console.print(f"  [green]FIX    [/green] {m}")
         for r in mres.removed:
@@ -124,6 +129,8 @@ def sweep(
 
     if dry_run:
         console.print("[dim]Dry-run complete. Re-run with --apply to execute.[/dim]")
+    if has_warnings:
+        sys.exit(2)
 
 
 @main.command()
