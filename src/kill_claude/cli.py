@@ -13,6 +13,7 @@ from rich.table import Table
 from kill_claude import __version__
 from kill_claude.guards.registry import TOP_20_STACKS, detect_stacks, install_guards
 from kill_claude.history import rewrite_git_history
+from kill_claude.pr import DEFAULT_BRANCH, DEFAULT_PR_TITLE, open_statement_pr
 from kill_claude.scanner import scan_machine, scan_repo
 from kill_claude.sweeper import sweep_machine, sweep_repo
 
@@ -203,6 +204,72 @@ def stacks(path: Path) -> None:
     for s in TOP_20_STACKS:
         table.add_row(s.id, s.name, s.tool, "YES" if s.id in detected else "")
     console.print(table)
+
+
+@main.command()
+@click.argument("path", type=click.Path(exists=True, path_type=Path), default=Path("."))
+@click.option("--preset", type=click.Choice(["declaude", "concise"]), default="declaude", help="Public statement template.")
+@click.option("--statement-file", type=click.Path(exists=True, path_type=Path), default=None, help="Custom markdown statement file (overrides --preset).")
+@click.option("--branch", default=DEFAULT_BRANCH, show_default=True, help="PR branch name.")
+@click.option("--base", "base_branch", default=None, help="Target base branch (auto-detected from origin/HEAD if omitted).")
+@click.option("--title", default=DEFAULT_PR_TITLE, show_default=True, help="Pull request title.")
+@click.option("--no-sweep", is_flag=True, help="Skip sweeping/migrating Claude configs before opening the PR.")
+@click.option("--with-guards", is_flag=True, help="Also install CI workflows, git hooks, and Top-20 stack bans in the PR.")
+@click.option("--no-docs", is_flag=True, help="Skip updating README.md and CHANGELOG.md.")
+@click.option("--mitnc-note", is_flag=True, help="Include an informational link to the-shop/mitnc (MIT + No Capture) in the PR body (does NOT change LICENSE).")
+@click.option("--mention-org", is_flag=True, help="Tag @anthropics in the PR body/comment (never tags unrelated personal handles like @claude).")
+@click.option("--comment", "post_comment", is_flag=True, help="Also post a statement comment on the created PR.")
+@click.option("--allow-dirty", is_flag=True, help="Allow running with uncommitted changes in the working tree.")
+@click.option("--apply", is_flag=True, help="Create branch, commit, push, and open the PR via `gh` (default is dry-run preview).")
+def pr(
+    path: Path,
+    preset: str,
+    statement_file: Path | None,
+    branch: str,
+    base_branch: str | None,
+    title: str,
+    no_sweep: bool,
+    with_guards: bool,
+    no_docs: bool,
+    mitnc_note: bool,
+    mention_org: bool,
+    post_comment: bool,
+    allow_dirty: bool,
+    apply: bool,
+) -> None:
+    """Open a #DeClaude statement PR migrating the repo and updating README.md & CHANGELOG.md."""
+    res = open_statement_pr(
+        path,
+        preset=preset,
+        statement_file=statement_file,
+        branch=branch,
+        base_branch=base_branch,
+        title=title,
+        with_sweep=not no_sweep,
+        with_guards=with_guards,
+        with_docs=not no_docs,
+        mitnc_note=mitnc_note,
+        mention_org=mention_org,
+        post_comment=post_comment,
+        allow_dirty=allow_dirty,
+        dry_run=not apply,
+    )
+    if res.error:
+        console.print(f"[bold red]ERROR:[/bold red] {res.error}")
+        sys.exit(1)
+
+    mode = "DRY-RUN" if res.dry_run else "PR CREATED"
+    console.print(f"[bold cyan]Statement PR ({mode}):[/bold cyan] {res.branch} -> {res.base_branch}")
+    if res.pr_url:
+        console.print(f"  [bold green]URL:[/bold green] {res.pr_url}")
+    console.print(f"  [bold]Title:[/bold] {res.pr_title}")
+    console.print(f"  [bold]Files queued/updated:[/bold] {len(res.files_updated)}")
+    for w in res.warnings:
+        console.print(f"  [yellow]WARN[/yellow] {w}")
+    if res.dry_run:
+        console.print("\n[bold]--- PR Body Preview ---[/bold]")
+        console.print(res.pr_body)
+        console.print("[dim]Dry-run complete. Re-run with --apply to commit, push, and open the PR.[/dim]")
 
 
 @main.command()

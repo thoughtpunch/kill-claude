@@ -2,6 +2,12 @@
 
 All notable changes to `kill-claude` will be documented in this file.
 
+## [0.2.0] - 2026-12-30
+
+### Added
+- **`kill-claude pr` command & TUI Tab 5 (`Open Statement PR`):** Creates a branch, optionally runs `sweep` and `guard`, idempotently updates `README.md` and `CHANGELOG.md` with a dated `#DeClaude` statement (covering privacy/telemetry, research freedom, and developer autonomy), and opens a PR via `gh` (dry-run by default).
+- Verified `#DeClaude` ecosystem references (`the-shop/mitnc`, `LiteLoaderCC/claude-risk-control-report`, `LiteLoaderCC/LiteloaderCC`), opt-in `--mitnc-note` informational checklist (never silently relicenses), and safe opt-in `--mention-org` (`@anthropics` only).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
