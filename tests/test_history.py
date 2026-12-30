@@ -26,6 +26,9 @@ def test_rewrite_git_history_purges_paths_and_trailers_with_backup(tmp_path: Pat
 
     (repo / "README.md").write_text("# Sample\n")
     (repo / "CLAUDE.md").write_text("# Secret Claude instructions\n")
+    (repo / "CLAUDE.md.example").write_text("Keep example")
+    (repo / "nested").mkdir()
+    (repo / "nested" / "claude.md").write_text("Remove this too")
     _git(repo, "add", ".")
     _git(
         repo,
@@ -47,6 +50,8 @@ def test_rewrite_git_history_purges_paths_and_trailers_with_backup(tmp_path: Pat
     assert res.backup_mirror is not None and Path(res.backup_mirror).exists()
     assert not (repo / "CLAUDE.md").exists()
     assert (repo / "README.md").exists()
+    assert (repo / "CLAUDE.md.example").exists()
+    assert not (repo / "nested" / "claude.md").exists()
     assert "Co-Authored-By: Claude" not in _git(repo, "log", "-1", "--format=%B")
     assert _git(repo, "remote", "get-url", "origin") == "https://github.com/example/sample-repo.git"
     assert res.force_push_hint is not None

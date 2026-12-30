@@ -90,7 +90,7 @@ TEXT_FILENAMES: frozenset[str] = frozenset({
 
 def _is_scannable_text(path: Path) -> bool:
     name_l = path.name.lower()
-    if name_l.startswith(".env") or name_l.endswith(".lock") or name_l in TEXT_FILENAMES:
+    if name_l.startswith((".env", "requirements")) or name_l.endswith(".lock") or name_l in TEXT_FILENAMES:
         return True
     if path.suffix.lower() in TEXT_EXTENSIONS:
         return True
@@ -180,12 +180,12 @@ def scan_repo(
                         )
 
     if include_history and (root / ".git").exists():
-        report.history_hits.extend(scan_git_history(root))
+        report.history_hits.extend(scan_git_history(root, errors=report.errors))
 
     return report
 
 
-def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
+def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list[str] | None = None) -> list[HistoryHit]:
     """Inspect git history for Claude commit trailers and historical banned paths."""
     hits: list[HistoryHit] = []
     if not (root / ".git").exists():
@@ -193,9 +193,10 @@ def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
 
     # 1. Commit messages mentioning Claude co-authorship / generation
     proc = subprocess.run(
-        ["git", "-C", str(root), "log", "--all", f"-n{max_commits}", "--format=%H%x1f%B%x1e"],
+        ["git", "-C", str(root), "log", "--all", *([f"-n{max_commits}"] if max_commits is not None else []), "--format=%H%x1f%B%x1e"],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
     )
     if proc.returncode == 0:
@@ -208,6 +209,9 @@ def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
             if m:
                 hits.append(HistoryHit(commit=sha[:10], kind="commit_message", detail="Matched prohibited attribution"))
 
+    elif errors is not None:
+        errors.append("Unable to inspect Git commit history")
+
     # 2. Historical paths matching CLAUDE.md / .claude / .claude-plugin
     proc_p = subprocess.run(
         [
@@ -219,6 +223,7 @@ def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
         ],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
     )
     if proc_p.returncode == 0:
@@ -236,6 +241,8 @@ def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
                     seen_paths.add(key)
                     hits.append(HistoryHit(commit=current_sha, kind="banned_path", detail=s))
 
+    elif errors is not None:
+        errors.append("Unable to inspect Git historical paths")
     return hits
 
 

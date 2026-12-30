@@ -71,7 +71,8 @@ def rewrite_git_history(
     restores full ``remote.origin.*`` settings, and never force-pushes automatically.
     """
     repo = repo.resolve()
-    hits_before = scan_git_history(repo)
+    errors: list[str] = []
+    hits_before = scan_git_history(repo, errors=errors)
     result = HistoryRewriteResult(
         repo=repo,
         dry_run=dry_run,
@@ -83,6 +84,12 @@ def rewrite_git_history(
         result.error = f"{repo} is not a git repository"
         return result
 
+    if errors:
+        result.error = "; ".join(errors)
+        return result
+    if not strip_paths and not strip_trailers:
+        result.error = "No history rewrite operation selected"
+        return result
     if not has_git_filter_repo():
         result.error = (
             "git-filter-repo is not installed. Install it first "
@@ -160,5 +167,8 @@ def rewrite_git_history(
                 f"git -C {qrepo} push --force --tags origin"
             )
 
-    result.hits_after = len(scan_git_history(repo))
+    result.hits_after = len(scan_git_history(repo, errors=errors))
+    if errors:
+        result.error = "; ".join(errors)
+        result.force_push_hint = None
     return result
