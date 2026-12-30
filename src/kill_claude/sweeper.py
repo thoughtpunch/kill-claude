@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from kill_claude.patterns import BANNED_DIRNAMES, BANNED_FILENAMES, PRUNE_DIRS
-from kill_claude.scanner import scan_machine
+from kill_claude.scanner import review_only_machine_paths, scan_machine, scan_repo
 
 
 @dataclass
@@ -25,6 +25,7 @@ class SweepResult:
     removed: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     backup_archive: str | None = None
+    failed: bool = False
 
 
 def _ensure_safe_dest(dest: Path, root: Path) -> None:
@@ -52,23 +53,45 @@ def _safe_source(path: Path, root: Path) -> None:
             _safe_source(child, root)
 
 
-def _backup_repo(root: Path) -> str | None:
-    """Archive affected source/destination entries, including ignored and untracked files."""
-    candidates: set[Path] = set()
-    for dirpath, dirs, files in os.walk(root):
-        parent = Path(dirpath)
+@dataclass
+class SweepDirectory:
+    parent: Path
+    sources: list[Path]
+    links: list[Path]
+    destinations: list[Path]
+
+
+def _inventory(root: Path) -> list[SweepDirectory]:
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    plan = []
+    for path, dirs, files in os.walk(root, onerror=fail):
+        parent = Path(path)
         if parent != root and (parent / ".git").exists():
-            dirs[:] = []
+            dirs.clear()
             continue
-        banned_dirs = [d for d in dirs if d.lower() in BANNED_DIRNAMES]
-        banned_files = [f for f in files if f.lower() in BANNED_FILENAMES or f.lower() == ".mcp.json"]
-        if banned_dirs or banned_files or any(f.lower() == "agents.md" and (parent / f).is_symlink() for f in files):
-            candidates.update(parent / n for n in banned_dirs + banned_files)
-            for n in files + dirs:
-                if n.lower() in {"agents.md", ".agents", ".codex", ".codex-plugin", "plugin.json"}:
-                    candidates.add(parent / n)
-        dirs[:] = [d for d in dirs if d not in PRUNE_DIRS and d not in banned_dirs
-                   and d not in {".agents", ".codex", ".codex-plugin"}]
+        sources = [parent / name for name in files if name.lower() in BANNED_FILENAMES | {".mcp.json"}]
+        sources.extend(parent / name for name in dirs if name.lower() in BANNED_DIRNAMES)
+        links = [parent / name for name in files if (parent / name).is_symlink()
+                 and name.lower() not in BANNED_FILENAMES and name.lower() != ".mcp.json"]
+        links = [link for link in links if "claude" in os.readlink(link).lower()
+                 and (link.name.lower() == "agents.md" or Path(os.readlink(link)).name.lower() == "claude.md")]
+        if sources or links:
+            destinations = [parent / name for name in files + dirs if name.lower() in
+                            {"agents.md", ".agents", ".codex", ".codex-plugin", "plugin.json"}]
+            names = [item.name.lower() for item in sources + destinations]
+            if len(names) != len(set(names)):
+                raise OSError(f"Case-colliding migration paths under {parent}")
+            plan.append(SweepDirectory(parent, sources, links, destinations))
+        dirs[:] = [d for d in dirs if d not in PRUNE_DIRS and d.lower() not in BANNED_DIRNAMES]
+    return plan
+
+
+def _backup_repo(root: Path, plan: list[SweepDirectory]) -> str | None:
+    """Archive the exact inventory consumed by the sweep, including ignored paths."""
+    candidates = {path for row in plan for path in row.sources + row.links + row.destinations}
+    candidates = {p for p in candidates if candidates.isdisjoint(p.parents)}
     if not candidates:
         return None
     # Private, unique sibling directory; never write archive into the target repo.
@@ -214,6 +237,18 @@ def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResul
         if not isinstance(cfg, dict):
             result.warnings.append(f"Non-object MCP entry '{name}' in {mcp_file.relative_to(root)} (kept source)")
             return False
+        args = cfg.get("args", [])
+        maps = [cfg.get(field, {}) for field in ("env", "headers")]
+        if (
+            not isinstance(args, list)
+            or any(not isinstance(value, str) for value in args)
+            or any(not isinstance(mapping, dict) or any(not isinstance(v, str) for v in mapping.values())
+                   for mapping in maps)
+            or any(not isinstance(cfg[key], str) or not cfg[key].strip()
+                   for key in ("command", "url", "serverUrl") if key in cfg)
+        ):
+            result.warnings.append(f"Invalid MCP field types for {name} (kept source)")
+            return False
         url_fields = {"url", "serverUrl", "headers", "type"}
         command_fields = {"command", "args", "env", "type"}
         remote = bool(cfg.get("url") or cfg.get("serverUrl"))
@@ -313,48 +348,47 @@ def sweep_repo(
     root = root.resolve()
     result = SweepResult(root=root, dry_run=dry_run)
     if not root.is_dir():
+        result.failed = True
         result.warnings.append("Sweep root is not a directory")
+        return result
+    try:
+        plan = _inventory(root)
+    except OSError as exc:
+        result.failed = True
+        result.warnings.append(f"Inventory failed before migration: {exc}")
         return result
     if not dry_run:
         try:
-            result.backup_archive = _backup_repo(root)
+            result.backup_archive = _backup_repo(root, plan)
         except (OSError, tarfile.TarError) as exc:
+            result.failed = True
             result.warnings.append(f"Backup failed; no changes made: {exc}")
             return result
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        p = Path(dirpath)
-        if p != root and (p / ".git").exists():
-            dirnames[:] = []
-            continue
+    # Rescue all consumers before any source disappears, including cross-directory links.
+    rescued_paths: set[Path] = set()
+    for row in plan:
+        for link in row.links:
+            target = link.resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                result.warnings.append(f"Unresolved or external instruction link: {link.relative_to(root)}")
+                continue
+            if not dry_run:
+                content = _neutralize_markdown(target.read_text(encoding="utf-8"))
+                with tempfile.NamedTemporaryFile(dir=link.parent, mode="w", encoding="utf-8", delete=False) as handle:
+                    handle.write(content)
+                os.replace(handle.name, link)
+            if link.name.lower() == "agents.md" and target.parent in {link.parent, link.parent / ".claude"}:
+                rescued_paths.add(target)
+            result.migrated.append(f"Promoted reverse symlink {link.relative_to(root)} to real file")
 
-        files_lower = {f.lower(): p / f for f in filenames}
+    for row in plan:
+        p = row.parent
+        filenames = [item.name for item in row.sources if item.name.lower() not in BANNED_DIRNAMES]
+        dirnames = [item.name for item in row.sources if item.name.lower() in BANNED_DIRNAMES]
+        files_lower = {item.name.lower(): item for item in row.sources + row.destinations}
         claude_md = files_lower.get("claude.md")
         agents_md = files_lower.get("agents.md")
-
-        # STEP 1 (BEFORE removing .claude/ or CLAUDE.md): Rescue reverse symlink AGENTS.md -> *claude*
-        rescued_paths: set[Path] = set()
-        if migrate and agents_md and agents_md.is_symlink():
-            raw_tgt = os.readlink(agents_md)
-            resolved_tgt = (agents_md.parent / raw_tgt).resolve()
-            if "claude" in raw_tgt.lower():
-                if not resolved_tgt.is_relative_to(root):
-                    result.warnings.append(
-                        f"Refusing to read reverse-symlink target outside repo: {agents_md.relative_to(root)} -> {raw_tgt}"
-                    )
-                elif resolved_tgt.exists() and resolved_tgt.is_file():
-                    content = _neutralize_markdown(resolved_tgt.read_text(encoding="utf-8", errors="replace"))
-                    if not dry_run:
-                        agents_md.unlink()
-                        agents_md.write_text(content, encoding="utf-8")
-                    rescued_paths.add(resolved_tgt)
-                    result.migrated.append(
-                        f"Promoted reverse symlink {agents_md.relative_to(root)} -> real file (from {raw_tgt})"
-                    )
-                else:
-                    result.warnings.append(
-                        f"Dangling reverse symlink {agents_md.relative_to(root)} -> {raw_tgt}; manual fix needed"
-                    )
 
         # STEP 2: Migrate CLAUDE.md -> AGENTS.md
         claude_md_migrated_ok = True
@@ -379,7 +413,7 @@ def sweep_repo(
                     at = target_agents.read_text(encoding="utf-8", errors="replace").strip()
                     is_ptr = ct in {"@AGENTS.md", "AGENTS.md", "@./AGENTS.md"}
                     if ct and _neutralize_markdown(ct) != at and not is_ptr:
-                        merged = at + "\n\n<!-- Migrated from CLAUDE.md -->\n\n" + _neutralize_markdown(ct) + "\n"
+                        merged = at + "\n\n" + _neutralize_markdown(ct) + "\n"
                         if not dry_run:
                             target_agents.write_text(merged, encoding="utf-8")
                         result.migrated.append(
@@ -401,7 +435,6 @@ def sweep_repo(
                 result.removed.append(str(mcp_file.relative_to(root)))
 
         # STEP 4: Handle .claude and .claude-plugin directories AFTER reverse-symlink rescue
-        next_dirs: list[str] = []
         for d in sorted(dirnames):
             if d in PRUNE_DIRS:
                 continue
@@ -453,6 +486,11 @@ def sweep_repo(
                                     if not dry_run:
                                         dest_skills.mkdir(parents=True, exist_ok=True)
                                         shutil.copytree(item, target, symlinks=True)
+                                        for markdown in target.rglob("*.md"):
+                                            original = markdown.read_text(encoding="utf-8")
+                                            cleaned = _neutralize_markdown(original)
+                                            if cleaned != original:
+                                                markdown.write_text(cleaned, encoding="utf-8")
                                     result.migrated.append(f"{item.relative_to(root)} -> {target.relative_to(root)}")
                                 elif item.suffix == ".md":
                                     ok, detail = _convert_command_to_skill(item, dest_skills, root, dry_run=dry_run)
@@ -541,8 +579,6 @@ def sweep_repo(
                             shutil.rmtree(full_d)
                     result.removed.append(rel_d + "/")
                 continue
-            next_dirs.append(d)
-        dirnames[:] = next_dirs
 
         # STEP 5: Remove banned files only when migrated cleanly (or migrate=False / force_delete)
         for fname in sorted(filenames):
@@ -557,6 +593,13 @@ def sweep_repo(
                     fpath.unlink()
                 result.removed.append(str(fpath.relative_to(root)))
 
+    if not dry_run:
+        report = scan_repo(root, include_history=False)
+        result.warnings.extend(report.errors)
+        result.warnings.extend(f"Review remaining content: {hit.path}:{hit.line_no} ({hit.rule})"
+                               for hit in report.content_matches)
+        for path in report.banned_files + report.banned_dirs + report.mcp_files + report.reverse_symlinks:
+            result.warnings.append(f"Remaining configuration: {path}")
     return result
 
 
@@ -580,8 +623,12 @@ def sweep_machine(
     archive_path = bdir / f"claude-machine-backup-{ts}.tar.gz"
     result.backup_archive = str(archive_path)
 
+    review_only = set(review_only_machine_paths(home))
     removable: list[Path] = []
     for item in traces:
+        if item in review_only:
+            result.warnings.append(f"Review manually (kept): {item}")
+            continue
         p = Path(item)
         if p.suffix == ".app" and not include_apps:
             result.warnings.append(
@@ -590,23 +637,44 @@ def sweep_machine(
             continue
         removable.append(p)
 
+    if not removable:
+        result.backup_archive = None
+        return result
+    if any(bdir.is_relative_to(p.resolve()) for p in removable):
+        result.failed = True
+        result.warnings.append("Backup directory is inside a removal target")
+        return result
     if not dry_run:
         bdir.mkdir(parents=True, exist_ok=True)
         os.chmod(bdir, 0o700)
-        with tarfile.open(archive_path, "w:gz") as tar:
+        with archive_path.open("xb") as handle, tarfile.open(fileobj=handle, mode="w:gz") as tar:
+            os.fchmod(handle.fileno(), 0o600)
             for p in removable:
-                if p.suffix == ".app" or not p.exists():
+                if p.suffix == ".app" or not (p.exists() or p.is_symlink()):
                     continue
                 try:
-                    arcname = str(p.resolve().relative_to(home))
+                    arcname = str(p.relative_to(home))
                 except ValueError:
                     arcname = str(p).lstrip("/")
                 tar.add(p, arcname=arcname)
-        os.chmod(archive_path, 0o600)
+
+
+    global_rules = home / ".claude" / "CLAUDE.md"
+    canonical = home / ".agents" / "AGENTS.md"
+    if global_rules.is_file() and not global_rules.parent.is_symlink() and not global_rules.is_symlink():
+        _ensure_safe_dest(canonical, home)
+        content = _neutralize_markdown(global_rules.read_text(encoding="utf-8"))
+        if canonical.exists() and canonical.read_text(encoding="utf-8") != content:
+            result.warnings.append("Global instructions conflict. Kept machine state for manual review.")
+            return result
+        if not dry_run and not canonical.exists():
+            canonical.parent.mkdir(parents=True, exist_ok=True)
+            canonical.write_text(content, encoding="utf-8")
+        result.migrated.append(f"Global instructions -> {canonical}")
 
     # Repair ~/.codex/AGENTS.md if it symlinks into ~/.claude/ (resolve relative to link's parent!)
     codex_agents = home / ".codex" / "AGENTS.md"
-    if codex_agents.is_symlink() and ".claude" in os.readlink(codex_agents):
+    if not codex_agents.parent.is_symlink() and codex_agents.is_symlink() and ".claude" in os.readlink(codex_agents):
         raw_link = os.readlink(codex_agents)
         src = (codex_agents.parent / raw_link).resolve()
         canonical = home / ".agents" / "AGENTS.md"
