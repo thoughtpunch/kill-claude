@@ -49,6 +49,7 @@ class ScanReport:
             self.banned_files
             or self.banned_dirs
             or self.mcp_files
+            or self.reverse_symlinks
             or self.content_matches
             or self.history_hits
             or self.machine_traces
@@ -60,6 +61,7 @@ class ScanReport:
             len(self.banned_files)
             + len(self.banned_dirs)
             + len(self.mcp_files)
+            + len(self.reverse_symlinks)
             + len(self.content_matches)
             + len(self.history_hits)
             + len(self.machine_traces)

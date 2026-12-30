@@ -20,7 +20,7 @@ jobs:
             echo "::error::Banned Claude files detected: $BANNED"
             exit 1
           fi
-          BAD_COMMITS=$(git log --all --format="%H %B" | grep -iE '(co-authored-by:[[:space:]]*claude|noreply@anthropic\.com|generated with \[?claude code\]?)' || true)
+          BAD_COMMITS=$(git log --all --format="%H %B" | grep -iE '(co-authored-by:[[:space:]]*claude|noreply@anthropic\.com|generated with \[?claude code\]?|claude-session-id:)' || true)
           if [ -n "$BAD_COMMITS" ]; then
             echo "::error::Banned Claude commit trailers detected."
             exit 1

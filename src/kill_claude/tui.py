@@ -133,8 +133,8 @@ class KillClaudeApp(App[None]):
         rep = scan_repo(self.target_dir, include_history=True)
         self._log(
             f"Files: {len(rep.banned_files)} | Dirs: {len(rep.banned_dirs)} | "
-            f".mcp.json: {len(rep.mcp_files)} | Content hits: {len(rep.content_matches)} | "
-            f"History hits: {len(rep.history_hits)}"
+            f".mcp.json: {len(rep.mcp_files)} | Reverse symlinks: {len(rep.reverse_symlinks)} | "
+            f"Content hits: {len(rep.content_matches)} | History hits: {len(rep.history_hits)}"
         )
         for item in rep.banned_files:
             self._log(f"  [red]FILE[/red] {item}")

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from kill_claude.patterns import HISTORY_BANNED_PATHS
 from kill_claude.scanner import scan_git_history
 
 
@@ -23,6 +23,9 @@ class HistoryRewriteResult:
     force_push_hint: str | None = None
     error: str | None = None
 
+
+# Exact path-component, case-insensitive regex for git-filter-repo --invert-paths
+HISTORY_BANNED_PATH_REGEX = r"(?i)(^|/)(claude\.md|claude\.local\.md|\.claudeignore|\.claude/|\.claude-plugin/)"
 
 MESSAGE_CALLBACK = r"""
 import re
@@ -44,6 +47,24 @@ def has_git_filter_repo() -> bool:
     return shutil.which("git-filter-repo") is not None
 
 
+def _read_origin_config(repo: Path) -> list[tuple[str, str]]:
+    """Capture all remote.origin.* config entries (fetch URL, push URL, refspecs)."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "config", "--get-regexp", r"^remote\.origin\."],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    entries: list[tuple[str, str]] = []
+    for line in proc.stdout.splitlines():
+        if " " in line:
+            k, v = line.split(" ", 1)
+            entries.append((k, v))
+    return entries
+
+
 def rewrite_git_history(
     repo: Path,
     *,
@@ -54,8 +75,8 @@ def rewrite_git_history(
 ) -> HistoryRewriteResult:
     """Purge Claude paths and commit trailers from git history using git-filter-repo.
 
-    Always creates a full ``git clone --mirror`` backup before rewriting.
-    Never force-pushes automatically.
+    Requires a clean working tree, creates a full ``git clone --mirror`` backup first,
+    restores full ``remote.origin.*`` settings, and never force-pushes automatically.
     """
     repo = repo.resolve()
     hits_before = scan_git_history(repo)
@@ -77,12 +98,9 @@ def rewrite_git_history(
         )
         return result
 
-    # Build git-filter-repo command
     cmd = ["git-filter-repo", "--force"]
     if strip_paths:
-        cmd.append("--invert-paths")
-        for p in HISTORY_BANNED_PATHS:
-            cmd.extend(["--path-glob", f"*{p}", "--path-glob", f"*{p}/*"])
+        cmd.extend(["--invert-paths", "--path-regex", HISTORY_BANNED_PATH_REGEX])
     if strip_trailers:
         cmd.extend(["--message-callback", MESSAGE_CALLBACK])
     result.command_ran = cmd
@@ -90,14 +108,22 @@ def rewrite_git_history(
     if dry_run:
         return result
 
-    # Preserve origin URL because git-filter-repo strips remotes by default for safety
-    rem_proc = subprocess.run(
-        ["git", "-C", str(repo), "remote", "get-url", "origin"],
+    # Safety gate: refuse to rewrite a dirty working tree / index (uncommitted work isn't in mirror)
+    st = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
         capture_output=True,
         text=True,
         check=False,
     )
-    origin_url = rem_proc.stdout.strip() if rem_proc.returncode == 0 else None
+    if st.returncode != 0 or st.stdout.strip():
+        result.error = (
+            "Refusing to rewrite git history with uncommitted changes. "
+            "Commit or stash your working tree first."
+        )
+        return result
+
+    # Capture complete origin remote config before git-filter-repo strips it
+    origin_entries = _read_origin_config(repo)
 
     # Mandatory mirror backup before touching a single git object
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -121,18 +147,26 @@ def rewrite_git_history(
         result.error = f"git-filter-repo failed (backup intact at {mirror_path}): {proc.stderr.strip()}"
         return result
 
-    # Restore origin remote so the user can inspect and force-push deliberately
-    if origin_url:
-        subprocess.run(
-            ["git", "-C", str(repo), "remote", "add", "origin", origin_url],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        result.force_push_hint = (
-            f"git -C {repo} push --force-with-lease --all origin && "
-            f"git -C {repo} push --force --tags origin"
-        )
+    # Restore complete origin remote config (URL, pushurl, refspecs) and verify
+    if origin_entries:
+        restore_failed = False
+        for key, val in origin_entries:
+            rc = subprocess.run(
+                ["git", "-C", str(repo), "config", "--add", key, val],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if rc.returncode != 0:
+                restore_failed = True
+                result.error = f"History rewritten, but restoring {key} failed: {rc.stderr.strip()}"
+                break
+        if not restore_failed:
+            qrepo = shlex.quote(str(repo))
+            result.force_push_hint = (
+                f"git -C {qrepo} push --force-with-lease --all origin && "
+                f"git -C {qrepo} push --force --tags origin"
+            )
 
     result.hits_after = len(scan_git_history(repo))
     return result

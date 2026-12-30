@@ -83,11 +83,20 @@ def scan(path: Path, no_history: bool, machine: bool, as_json: bool) -> None:
 @click.argument("path", type=click.Path(exists=True, path_type=Path), default=Path("."))
 @click.option("--apply", is_flag=True, help="Apply changes (default is dry-run preview).")
 @click.option("--no-migrate", is_flag=True, help="Delete Claude configs without migrating to AGENTS.md/.agents/.codex.")
+@click.option("--force-delete", is_flag=True, help="Remove .claude/ and .mcp.json even when unmigrated files or conflicts remain.")
 @click.option("--machine", is_flag=True, help="Archive and remove local machine traces (~/.claude*, Claude Desktop).")
-def sweep(path: Path, apply: bool, no_migrate: bool, machine: bool) -> None:
+@click.option("--include-apps", is_flag=True, help="Also remove /Applications/Claude.app during --machine cleanup.")
+def sweep(
+    path: Path,
+    apply: bool,
+    no_migrate: bool,
+    force_delete: bool,
+    machine: bool,
+    include_apps: bool,
+) -> None:
     """Migrate to vendor-neutral AGENTS.md and remove all Claude/Anthropic traces."""
     dry_run = not apply
-    res = sweep_repo(path, migrate=not no_migrate, dry_run=dry_run)
+    res = sweep_repo(path, migrate=not no_migrate, dry_run=dry_run, force_delete=force_delete)
     mode = "DRY-RUN" if dry_run else "APPLIED"
     console.print(f"[bold cyan]Repo sweep ({mode}):[/bold cyan] {res.root}")
     for m in res.migrated:
@@ -98,12 +107,14 @@ def sweep(path: Path, apply: bool, no_migrate: bool, machine: bool) -> None:
         console.print(f"  [yellow]WARN   [/yellow] {w}")
 
     if machine:
-        mres = sweep_machine(dry_run=dry_run)
+        mres = sweep_machine(dry_run=dry_run, include_apps=include_apps)
         console.print(f"[bold cyan]Machine sweep ({mode}):[/bold cyan] backup={mres.backup_archive}")
         for m in mres.migrated:
             console.print(f"  [green]FIX    [/green] {m}")
         for r in mres.removed:
             console.print(f"  [red]REMOVE [/red] {r}")
+        for w in mres.warnings:
+            console.print(f"  [yellow]WARN   [/yellow] {w}")
 
     if dry_run:
         console.print("[dim]Dry-run complete. Re-run with --apply to execute.[/dim]")
@@ -144,7 +155,15 @@ def history(path: Path, apply: bool, keep_paths: bool, keep_trailers: bool, back
 @click.option("--all-stacks", is_flag=True, help="Install ban configs for ALL Top-20 languages/frameworks.")
 @click.option("--dry-run", is_flag=True, help="Preview files that would be written.")
 @click.option("--no-githooks", is_flag=True, help="Do not set git core.hooksPath to .githooks.")
-def guard(path: Path, stacks: tuple[str, ...], all_stacks: bool, dry_run: bool, no_githooks: bool) -> None:
+@click.option("--overwrite", is_flag=True, help="Overwrite existing non-kill-claude hook/CI files and core.hooksPath.")
+def guard(
+    path: Path,
+    stacks: tuple[str, ...],
+    all_stacks: bool,
+    dry_run: bool,
+    no_githooks: bool,
+    overwrite: bool,
+) -> None:
     """Install CI workflows, pre-commit hooks, and Top-20 language/framework Anthropic bans."""
     try:
         res = install_guards(
@@ -153,6 +172,7 @@ def guard(path: Path, stacks: tuple[str, ...], all_stacks: bool, dry_run: bool, 
             all_stacks=all_stacks,
             dry_run=dry_run,
             activate_githooks=not no_githooks,
+            overwrite=overwrite,
         )
     except ValueError as exc:
         console.print(f"[bold red]ERROR:[/bold red] {exc}")
@@ -161,6 +181,8 @@ def guard(path: Path, stacks: tuple[str, ...], all_stacks: bool, dry_run: bool, 
     console.print(f"[bold green]Guards installed ({'DRY-RUN' if dry_run else 'APPLIED'}):[/bold green] stacks={res.stacks_selected}")
     for f in res.files_written:
         console.print(f"  [green]WROTE[/green] {f}")
+    for c in res.skipped_conflicts:
+        console.print(f"  [yellow]SKIP [/yellow] {c}")
     if res.git_hooks_configured:
         console.print("  [cyan]GIT[/cyan] core.hooksPath set to .githooks")
 
