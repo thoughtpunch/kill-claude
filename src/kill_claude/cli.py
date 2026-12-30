@@ -60,6 +60,7 @@ def scan(path: Path, no_history: bool, machine: bool, as_json: bool) -> None:
             "mcp_files": report.mcp_files,
             "reverse_symlinks": report.reverse_symlinks,
             "content_matches": [m.__dict__ for m in report.content_matches],
+            "informational_matches": [m.__dict__ for m in report.informational_matches],
             "history_hits": [h.__dict__ for h in report.history_hits],
             "machine_traces": report.machine_traces,
             "errors": report.errors,
@@ -76,6 +77,8 @@ def scan(path: Path, no_history: bool, machine: bool, as_json: bool) -> None:
     table.add_row(".mcp.json", str(len(report.mcp_files)), ", ".join(report.mcp_files[:4]))
     table.add_row("Reverse symlinks", str(len(report.reverse_symlinks)), ", ".join(report.reverse_symlinks[:3]))
     table.add_row("SDK/Key matches", str(len(report.content_matches)), ", ".join(f"{m.path}:{m.line_no}" for m in report.content_matches[:3]))
+    if report.informational_matches:
+        table.add_row("Informational docs", str(len(report.informational_matches)), ", ".join(f"{m.path}:{m.line_no}" for m in report.informational_matches[:3]))
     table.add_row("Git history hits", str(len(report.history_hits)), ", ".join(f"{h.commit}:{h.kind}" for h in report.history_hits[:3]))
     if machine:
         table.add_row("Machine traces", str(len(report.machine_traces)), ", ".join(report.machine_traces[:3]))
