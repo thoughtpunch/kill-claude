@@ -118,3 +118,40 @@ def test_lease_works_with_removed_tracking_refs(tmp_path: Path) -> None:
     assert not result.error and f"--force-with-lease=refs/heads/main:{old}" in result.force_push_hint
     subprocess.run(shlex.split(result.force_push_hint), check=True, capture_output=True)
     assert _git(origin, "rev-parse", "main") == _git(repo, "rev-parse", "HEAD") != old
+
+
+@pytest.mark.skipif(not has_git_filter_repo(), reason="git-filter-repo not installed")
+def test_lease_rejects_diverged_bare_origin_without_clobbering(tmp_path: Path) -> None:
+    import shlex
+
+    repo = tmp_path / "repo"
+    peer = tmp_path / "peer"
+    origin = tmp_path / "origin.git"
+    repo.mkdir()
+    _git(tmp_path, "init", "--bare", str(origin))
+    _git(repo, "init", "-b", "main")
+    _git(repo, "remote", "add", "origin", str(origin))
+    (repo / "keep").write_text("content")
+    (repo / "CLAUDE.md").write_text("rules")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+    _git(repo, "push", "-u", "origin", "main")
+    old = _git(repo, "rev-parse", "HEAD")
+
+    # Another collaborator pushes a newer commit to origin/main
+    _git(tmp_path, "clone", str(origin), str(peer))
+    _git(peer, "checkout", "main")
+    (peer / "upstream.txt").write_text("keep remote work\n")
+    _git(peer, "add", "upstream.txt")
+    _git(peer, "-c", "user.name=Peer", "-c", "user.email=peer@example.com", "commit", "-m", "peer commit")
+    _git(peer, "push", "origin", "main")
+    remote_tip = _git(origin, "rev-parse", "main")
+    assert remote_tip != old
+
+    result = rewrite_git_history(repo, dry_run=False)
+    assert not result.error and result.force_push_hint
+    assert f"--force-with-lease=refs/heads/main:{old}" in result.force_push_hint
+
+    push = subprocess.run(shlex.split(result.force_push_hint), capture_output=True, text=True)
+    assert push.returncode != 0
+    assert _git(origin, "rev-parse", "main") == remote_tip

@@ -9,9 +9,12 @@ and attribution, and generate guards for future commits.
 `scan` walks nested repositories and checks supported text files, including dotenv files,
 ignore rules, common lockfiles, manifests and workflow definitions. The history check looks for
 selected configuration paths, bot attribution, local `claude/` branches and changes containing
-known key, workflow or endpoint patterns. Findings include documentation and comments. Review
-the rule and location before editing. Exact copies of generated guard files are exempt from
-working-tree content checks because they contain the prohibited patterns by design.
+known key, workflow or endpoint patterns. Prose mentions of Claude or Anthropic inside documentation
+files (`README.md`, `CHANGELOG.md`, `LICENSE`, `NOTICE`, `CONTRIBUTING.md`, etc.) are separated into
+`informational_matches` so `#DeClaude` statements do not trigger false-dirty scans, while real keys,
+SDK imports, model IDs, or endpoints inside docs remain blocking `content_matches`. Exact copies of
+generated guard files are exempt from working-tree content checks because they contain the prohibited
+patterns by design.
 
 `sweep` operates on the selected repository. Run it separately in each nested repository.
 It preserves application code, dependency declarations, workflow files and prose for manual
@@ -25,12 +28,29 @@ commands use explicit leases on the original local branch tips. A different remo
 manual reconciliation. No tags are pushed. GitHub PRs, comments, forks, cached refs, apps and
 hosted secrets require separate review. Rotate credentials that were committed.
 
-For session archival, restoration and software removal see
-[0xSero/claude-exit](https://github.com/0xSero/claude-exit).
-For a separate device inspection check see
-[LayoutXML/Umber-Finch-check](https://github.com/LayoutXML/Umber-Finch-check).
-These tools run independently. Machine scanning covers known filesystem paths.
-Review alternate profiles, editor extensions, installed binaries and OS credential stores separately.
+## Related Projects & Scope Boundary
+
+`kill-claude` focuses on the **cleanest, safest, inspectable transfer off Claude today**: migrating
+repo/user configs to `AGENTS.md` / `.agents/` / `.codex/`, opening clean `#DeClaude` statement PRs,
+installing forward-looking CI/hook/linter guards, and reporting any remaining traces honestly.
+It intentionally does **not** bundle, vendor, or auto-install external archival, uninstaller, or
+forensic tools. Use these dedicated community projects directly when you need their scope:
+
+| Project | License | What It Covers (Separate Scope) |
+| :--- | :--- | :--- |
+| [`0xSero/claude-exit`](https://github.com/0xSero/claude-exit) | MIT | Full session backup, encrypted archive, uninstall, and restoration for Claude Code & Claude Desktop. |
+| [`LayoutXML/Umber-Finch-check`](https://github.com/LayoutXML/Umber-Finch-check) | None declared *(link only)* | Read-only forensic check for Claude Desktop's undisclosed device inspection module across macOS/Linux/Windows. |
+| [`tornikeo/declaude`](https://github.com/tornikeo/declaude) | MIT | Forensic audit skill for scanning codebases and instruction files for Claude-authored patterns. |
+| [`delip/declauded`](https://github.com/delip/declauded) | MITNC-1.0 *(link only)* | `#DeClaude` community badges and protest declarations (different license from MIT; not vendored here). |
+| [`ediiloupatty/declaude`](https://github.com/ediiloupatty/declaude) | MIT | Rewriting/flushing Claude co-author attribution from GitHub's Contributors graph. |
+
+## Manual Follow-Ups Outside Local Repo Scope
+
+Local repo/machine tooling cannot reach hosted services or OS secret stores. Complete these steps manually:
+
+- **Rotate credentials:** Immediately revoke and rotate any `ANTHROPIC_API_KEY` or OAuth token that was ever committed to Git or stored in `.env` / `.mcp.json` (even after `git-filter-repo`).
+- **OS credential stores & alternate profiles:** Check macOS Keychain (e.g., `Claude Code-credentials`), Linux Secret Service / Windows Credential Manager, alternate `CLAUDE_CONFIG_DIR` folders (e.g., `~/.claude-work`), IDE extensions (VS Code / Cursor / JetBrains), and installed CLI binaries.
+- **GitHub / GitLab hosted surfaces:** Remove the Claude GitHub App installation, delete hosted repository/organization secrets (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`), review historical PR comments/reviews by `claude[bot]`, note that GitHub retains cached `refs/pull/*` refs and public forks outside your clone, and reconcile any diverged remote branches before force-pushing.
 
 ## Prior Art (Reused vs. Built)
 

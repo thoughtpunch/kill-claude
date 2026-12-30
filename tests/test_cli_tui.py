@@ -107,4 +107,43 @@ def test_working_content_survives_and_is_reported_after_history(tmp_path: Path) 
     assert history.exit_code == 2 and "Review required" in history.output
     scan = runner.invoke(main, ["scan", str(tmp_path), "--json"])
     assert scan.exit_code == 1 and "SYNTHETICEXAMPLE" not in scan.output
-    assert {m["path"] for m in json.loads(scan.output)["content_matches"]} == set(files)
+    payload = json.loads(scan.output)
+    assert {m["path"] for m in payload["content_matches"]} == set(files) - {"README.md"}
+    assert {m["path"] for m in payload["informational_matches"]} == {"README.md"}
+
+
+def test_declaude_docs_scan_clean_while_doc_secrets_and_sdk_block(tmp_path: Path) -> None:
+    from kill_claude.pr import render_statement, update_statement_docs
+
+    (tmp_path / "CLAUDE.md").write_text("# Old rules\n")
+    runner = CliRunner()
+    assert runner.invoke(main, ["sweep", str(tmp_path), "--apply"]).exit_code == 0
+
+    rendered = render_statement(preset="declaude", date_str="2026-12-30")
+    update_statement_docs(
+        tmp_path,
+        readme_section=rendered["readme_section"],
+        changelog_entry=rendered["changelog_entry"],
+        date_str="2026-12-30",
+        dry_run=False,
+    )
+
+    clean = runner.invoke(main, ["scan", str(tmp_path), "--no-history", "--json"])
+    assert clean.exit_code == 0
+    clean_data = json.loads(clean.output)
+    assert clean_data["content_matches"] == []
+    assert {"README.md", "CHANGELOG.md"} <= {m["path"] for m in clean_data["informational_matches"]}
+
+    # Mixing benign #DeClaude prose with real SDK import & key in README.md must block & redact
+    (tmp_path / "README.md").write_text(
+        "# Project\n\nRemoved Claude on 2026-12-30 (#DeClaude).\n"
+        "```python\nimport anthropic\n```\n"
+        "ANTHROPIC_API_KEY=sk-ant-api03-SECRETVALUE123456\n"
+    )
+    dirty = runner.invoke(main, ["scan", str(tmp_path), "--no-history", "--json"])
+    assert dirty.exit_code == 1
+    assert "SECRETVALUE123456" not in dirty.output
+    dirty_data = json.loads(dirty.output)
+    blocking_rules = {m["rule"] for m in dirty_data["content_matches"] if m["path"] == "README.md"}
+    assert {"anthropic_py_sdk", "anthropic_api_key", "anthropic_env_var"} <= blocking_rules
+    assert any(m["path"] == "README.md" for m in dirty_data["informational_matches"])
