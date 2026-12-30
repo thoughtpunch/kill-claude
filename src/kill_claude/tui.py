@@ -126,10 +126,11 @@ class KillClaudeApp(App[None]):
                         "(privacy/telemetry, research freedom, developer autonomy)."
                     )
                     yield Checkbox("Sweep & migrate Claude configs -> AGENTS.md / .agents / .codex", value=True, id="chk-pr-sweep")
-                    yield Checkbox("Also install CI workflows & Top-20 stack ban guards", value=True, id="chk-pr-guards")
+                    yield Checkbox("Also install CI workflows & Top-20 stack ban guards", value=False, id="chk-pr-guards")
                     yield Checkbox("Update README.md & CHANGELOG.md with dated #DeClaude statement", value=True, id="chk-pr-docs")
-                    yield Checkbox("Include informational link to the-shop/mitnc (MIT + No Capture; does not change LICENSE)", value=True, id="chk-pr-mitnc")
+                    yield Checkbox("Include informational link to the-shop/mitnc (MIT + No Capture; does not change LICENSE)", value=False, id="chk-pr-mitnc")
                     yield Checkbox("Tag @anthropics in PR body/comment (never tags unrelated personal @claude handle)", value=False, id="chk-pr-mention")
+                    yield Checkbox("Post a separate PR comment", value=False, id="chk-pr-comment")
                     yield Checkbox("Dry-run preview only (uncheck to push branch & open PR via gh)", value=True, id="chk-pr-dry")
                     with Horizontal(classes="controls"):
                         yield Button("Preview / Open Statement PR", id="btn-open-pr", variant="primary")
@@ -151,7 +152,8 @@ class KillClaudeApp(App[None]):
         self._log(
             f"Files: {len(rep.banned_files)} | Dirs: {len(rep.banned_dirs)} | "
             f".mcp.json: {len(rep.mcp_files)} | Reverse symlinks: {len(rep.reverse_symlinks)} | "
-            f"Content hits: {len(rep.content_matches)} | History hits: {len(rep.history_hits)}"
+            f"Content hits: {len(rep.content_matches)} | Info docs: {len(rep.informational_matches)} | "
+            f"History hits: {len(rep.history_hits)}"
         )
         for item in rep.banned_files:
             self._log(f"  [red]FILE[/red] {item}")
@@ -165,6 +167,8 @@ class KillClaudeApp(App[None]):
             self._log(f"  [magenta]{m.rule}[/magenta] {m.path}:{m.line_no} -> {m.snippet}")
         for h in rep.history_hits[:25]:
             self._log(f"  [blue]HISTORY[/blue] {h.commit} [{h.kind}] {h.detail}")
+        for error in rep.errors:
+            self._log(f"[yellow]Scan incomplete: {error}[/yellow]")
         if rep.is_clean:
             self._log("[bold green]Clean! Zero Claude/Anthropic traces found in repo.[/bold green]")
 
@@ -183,6 +187,8 @@ class KillClaudeApp(App[None]):
             res = sweep_repo(self.target_dir, migrate=migrate, dry_run=dry_run)
             mode = "DRY-RUN" if dry_run else "APPLIED"
             self._log(f"[bold cyan]Sweep ({mode}): migrated={len(res.migrated)}, removed={len(res.removed)}[/bold cyan]")
+            if res.backup_archive:
+                self._log(f"Backup: {res.backup_archive}")
             for m in res.migrated:
                 self._log(f"  [green]MIGRATE[/green] {m}")
             for r in res.removed:
@@ -196,6 +202,8 @@ class KillClaudeApp(App[None]):
             self._log(f"[bold cyan]Machine cleanup ({mode}): backup={res.backup_archive}[/bold cyan]")
             for r in res.removed:
                 self._log(f"  [red]REMOVE[/red] {r}")
+            for warning in res.warnings:
+                self._log(f"Warning: {warning}")
         elif bid == "btn-run-history":
             if not has_git_filter_repo():
                 self._log("[bold red]git-filter-repo not installed (`brew install git-filter-repo`).[/bold red]")
@@ -212,13 +220,18 @@ class KillClaudeApp(App[None]):
             if res.error:
                 self._log(f"[bold red]ERROR:[/bold red] {res.error}")
             elif res.dry_run:
-                self._log(f"[yellow]DRY-RUN:[/yellow] {res.hits_before} history hit(s) would be rewritten. Check confirmation box to execute.")
+                self._log(f"[yellow]DRY-RUN:[/yellow] {res.hits_before} history finding(s). Rewrite covers selected paths and trailers. Check confirmation box to execute.")
             else:
                 self._log(
-                    f"[bold green]History rewritten![/bold green] hits {res.hits_before} -> {res.hits_after}\n"
+                    f"[bold green]History findings after path and trailer rewrite[/bold green] hits {res.hits_before} -> {res.hits_after}\n"
                     f"  Mirror backup: {res.backup_mirror}\n"
-                    f"  Push when ready: {res.force_push_hint or '(no origin remote)'}"
                 )
+                remaining = scan_repo(self.target_dir, include_history=False)
+                if res.hits_after or not remaining.is_clean:
+                    self._log(f"Review required: {remaining.total_findings} working-tree findings, "
+                              f"{len(remaining.errors)} scan errors, {res.hits_after} historical findings.")
+                elif res.force_push_hint:
+                    self._log(f"Push after review: {res.force_push_hint}")
         elif bid in ("btn-install-guards", "btn-install-all"):
             sel_list = self.query_one("#stack-list", SelectionList)
             stacks = None if bid == "btn-install-all" else list(sel_list.selected)
@@ -233,6 +246,12 @@ class KillClaudeApp(App[None]):
             self._log(f"[bold green]Installed {len(res.files_written)} guard files for stacks: {res.stacks_selected}[/bold green]")
             for f in res.files_written:
                 self._log(f"  [green]WROTE[/green] {f}")
+            for conflict in res.skipped_conflicts:
+                self._log(f"  [yellow]CONFLICT[/yellow] {conflict}")
+            if res.integration_required:
+                self._log(f"Manual native linter integration required: {', '.join(res.integration_required)}")
+            if res.ci_scripts_generated:
+                self._log(f"CI scripts generated (not verified active): {', '.join(res.ci_scripts_generated)}")
         elif bid == "btn-open-pr":
             dry_run = self.query_one("#chk-pr-dry", Checkbox).value
             res = open_statement_pr(
@@ -243,7 +262,7 @@ class KillClaudeApp(App[None]):
                 with_docs=self.query_one("#chk-pr-docs", Checkbox).value,
                 mitnc_note=self.query_one("#chk-pr-mitnc", Checkbox).value,
                 mention_org=self.query_one("#chk-pr-mention", Checkbox).value,
-                post_comment=not dry_run,
+                post_comment=self.query_one("#chk-pr-comment", Checkbox).value,
                 dry_run=dry_run,
             )
             if res.error:

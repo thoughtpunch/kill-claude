@@ -88,12 +88,16 @@ def test_open_statement_pr_apply_with_mocked_git_and_gh(tmp_path: Path, monkeypa
     (tmp_path / "CLAUDE.md").write_text("# Legacy rules\n")
     _git(tmp_path, "add", ".")
     _git(tmp_path, "commit", "-m", "init")
+    _git(tmp_path, "remote", "add", "origin", "https://github.com/example/demo.git")
+    head_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
 
     calls: list[list[str]] = []
     real_run = subprocess.run
 
     def fake_run(cmd, cwd=None, **kwargs):
         calls.append(cmd)
+        if cmd[:2] == ["git", "ls-remote"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{head_sha}\trefs/heads/main\n", stderr="")
         if cmd[:2] == ["git", "push"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:3] == ["gh", "pr", "create"]:
@@ -125,3 +129,229 @@ def test_open_statement_pr_apply_with_mocked_git_and_gh(tmp_path: Path, monkeypa
     assert (tmp_path / "CHANGELOG.md").exists()
     assert any(c[:3] == ["gh", "pr", "create"] for c in calls)
     assert any(c[:3] == ["gh", "pr", "comment"] for c in calls)
+
+
+def test_pr_blocks_ignored_mcp_dirty_files_and_existing_branch(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("kill_claude.pr.shutil.which", lambda name: "/usr/bin/gh")
+    _git(tmp_path, "init", "-b", "main")
+    (tmp_path / ".gitignore").write_text(".mcp.json\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+    mcp = tmp_path / ".mcp.json"
+    mcp.write_text('{"demo":{"command":"test","env":{"TOKEN":"private"}}}')
+    assert "MCP" in open_statement_pr(tmp_path, dry_run=False).error
+    assert not (tmp_path / ".agents").exists()
+    mcp.unlink()
+    dirty = tmp_path / ".env"
+    dirty.write_text("private")
+    assert "uncommitted" in open_statement_pr(tmp_path, dry_run=False, allow_dirty=True).error
+    dirty.unlink()
+    _git(tmp_path, "branch", "existing")
+    assert "Cannot create" in open_statement_pr(tmp_path, branch="existing", dry_run=False).error
+
+
+def test_pr_blocks_ahead_of_origin_base_and_gitignored_destination(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("kill_claude.pr.shutil.which", lambda name: "/usr/bin/gh")
+
+    # 1. Ahead-of-origin local base must be refused in BOTH dry-run and apply
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", str(bare))
+    repo = tmp_path / "ahead"
+    _git(tmp_path, "clone", str(bare), str(repo))
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "CLAUDE.md").write_text("# Old\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "push", "-u", "origin", "HEAD:main")
+    _git(repo, "checkout", "-B", "main")
+    _git(repo, "remote", "set-head", "origin", "main")
+
+    (repo / "unpushed.txt").write_text("unrelated wip\n")
+    _git(repo, "add", "unpushed.txt")
+    _git(repo, "commit", "-m", "wip: unpushed commit")
+
+    for dry in (True, False):
+        r_ahead = open_statement_pr(repo, dry_run=dry)
+        assert r_ahead.error and "differs from origin/main" in r_ahead.error
+
+    # 2. Gitignored destination (.agents/) with tracked .claude/skills must be refused in BOTH dry-run and apply
+    repo2 = tmp_path / "ignored-dest"
+    repo2.mkdir()
+    _git(repo2, "init", "-b", "main")
+    _git(repo2, "config", "user.name", "Test")
+    _git(repo2, "config", "user.email", "test@example.com")
+    (repo2 / ".gitignore").write_text(".agents/\n")
+    (repo2 / ".claude" / "skills" / "demo").mkdir(parents=True)
+    (repo2 / ".claude" / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\nBody\n")
+    _git(repo2, "add", "-A")
+    _git(repo2, "commit", "-m", "init")
+
+    for dry in (True, False):
+        r_ign = open_statement_pr(repo2, dry_run=dry)
+        assert r_ign.error and "ignored by .gitignore" in r_ign.error
+
+    # 3. Ignored individual child under a tracked skill directory must be refused (both dry-run and apply)
+    repo3 = tmp_path / "ignored-child"
+    repo3.mkdir()
+    _git(repo3, "init", "-b", "main")
+    _git(repo3, "config", "user.name", "Test")
+    _git(repo3, "config", "user.email", "test@example.com")
+    (repo3 / ".gitignore").write_text("*.secret\n")
+    (repo3 / ".claude" / "skills" / "demo").mkdir(parents=True)
+    (repo3 / ".claude" / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\ndescription: x\n---\nBody\n")
+    (repo3 / ".claude" / "skills" / "demo" / "extra.secret").write_text("tracked-force-added\n")
+    _git(repo3, "add", "-f", ".gitignore", ".claude/skills/demo/SKILL.md", ".claude/skills/demo/extra.secret")
+    _git(repo3, "commit", "-m", "init")
+
+    for dry in (True, False):
+        r_child = open_statement_pr(repo3, dry_run=dry)
+        assert r_child.error and "ignored by .gitignore" in r_child.error
+
+    # 4. Ignored AGENTS.md must be refused (both dry-run and apply)
+    repo4 = tmp_path / "ignored-agents"
+    repo4.mkdir()
+    _git(repo4, "init", "-b", "main")
+    _git(repo4, "config", "user.name", "Test")
+    _git(repo4, "config", "user.email", "test@example.com")
+    (repo4 / ".gitignore").write_text("AGENTS.md\n")
+    (repo4 / "CLAUDE.md").write_text("# Old rules\n")
+    _git(repo4, "add", "-A")
+    _git(repo4, "commit", "-m", "init")
+
+    for dry in (True, False):
+        r_agents = open_statement_pr(repo4, dry_run=dry)
+        assert r_agents.error and "ignored by .gitignore" in r_agents.error
+
+    # 5. Stale tracking ref (origin/main advanced by another clone) must be refused (both dry-run and apply)
+    bare_stale = tmp_path / "origin-stale.git"
+    _git(tmp_path, "init", "--bare", str(bare_stale))
+    c1 = tmp_path / "clone1"
+    _git(tmp_path, "clone", str(bare_stale), str(c1))
+    _git(c1, "config", "user.name", "Test")
+    _git(c1, "config", "user.email", "test@example.com")
+    (c1 / "CLAUDE.md").write_text("# Old\n")
+    _git(c1, "add", ".")
+    _git(c1, "commit", "-m", "init")
+    _git(c1, "push", "-u", "origin", "HEAD:main")
+    _git(c1, "checkout", "-B", "main")
+    _git(c1, "remote", "set-head", "origin", "main")
+
+    c2 = tmp_path / "clone2"
+    _git(tmp_path, "clone", str(bare_stale), str(c2))
+    _git(c2, "config", "user.name", "Other")
+    _git(c2, "config", "user.email", "other@example.com")
+    _git(c2, "checkout", "main")
+    (c2 / "remote-update.txt").write_text("upstream change\n")
+    _git(c2, "add", "remote-update.txt")
+    _git(c2, "commit", "-m", "upstream commit")
+    _git(c2, "push", "origin", "main")
+
+    for dry in (True, False):
+        r_stale = open_statement_pr(c1, dry_run=dry)
+        assert r_stale.error and "stale tracking ref" in r_stale.error
+
+
+def test_pr_apply_against_real_bare_remote_pushes_only_migration_files(tmp_path: Path, monkeypatch) -> None:
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", str(bare))
+    repo = tmp_path / "work"
+    _git(tmp_path, "clone", str(bare), str(repo))
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "CLAUDE.md").write_text("# Old rules\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "push", "-u", "origin", "HEAD:main")
+    _git(repo, "checkout", "-B", "main")
+    _git(repo, "remote", "set-head", "origin", "main")
+
+    real_run = subprocess.run
+    gh_calls: list[list[str]] = []
+
+    def fake_gh(cmd, cwd=None, **kwargs):
+        if cmd and cmd[0] == "gh":
+            gh_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/example/work/pull/9\n", stderr="")
+        return real_run(cmd, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr("kill_claude.pr.shutil.which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr("kill_claude.pr.subprocess.run", fake_gh)
+
+    preview = open_statement_pr(repo, dry_run=True, date_str="2026-12-30")
+    assert preview.error is None
+    assert preview.files_updated
+
+    res = open_statement_pr(repo, dry_run=False, date_str="2026-12-30")
+    assert res.error is None
+    assert res.pr_url == "https://github.com/example/work/pull/9"
+    assert set(res.files_updated) == set(preview.files_updated)
+    # Verify branch genuinely pushed to bare remote with only migration + doc files
+    refs = subprocess.run(
+        ["git", "-C", str(bare), "for-each-ref", "--format=%(refname:short)"],
+        check=True, capture_output=True, text=True,
+    ).stdout.splitlines()
+    assert "chore/declaude-remove-anthropic" in refs
+    changed = subprocess.run(
+        ["git", "-C", str(bare), "diff", "--no-renames", "--name-only", "main..chore/declaude-remove-anthropic"],
+        check=True, capture_output=True, text=True,
+    ).stdout.splitlines()
+    assert set(changed) == {"AGENTS.md", "CHANGELOG.md", "CLAUDE.md", "README.md"}
+    assert len(gh_calls) == 1 and gh_calls[0][:3] == ["gh", "pr", "create"]
+
+
+def test_pr_blocks_symlink_chain_to_ignored_secret_and_missing_remote_base(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("kill_claude.pr.shutil.which", lambda name: "/usr/bin/gh")
+
+    # 1. P0 regression: AGENTS.md -> CLAUDE.md -> ignored .env must be refused before materializing or pushing
+    bare = tmp_path / "origin-sym.git"
+    _git(tmp_path, "init", "--bare", str(bare))
+    repo = tmp_path / "sym-repo"
+    _git(tmp_path, "clone", str(bare), str(repo))
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text("DATABASE_PASSWORD=synthetic-secret\n")
+    (repo / "CLAUDE.md").symlink_to(".env")
+    (repo / "AGENTS.md").symlink_to("CLAUDE.md")
+    _git(repo, "add", ".gitignore", "CLAUDE.md", "AGENTS.md")
+    _git(repo, "commit", "-m", "init")
+    _git(repo, "push", "-u", "origin", "HEAD:main")
+    _git(repo, "checkout", "-B", "main")
+    _git(repo, "remote", "set-head", "origin", "main")
+
+    for dry in (True, False):
+        r = open_statement_pr(repo, dry_run=dry)
+        assert r.error and "approved CLAUDE.md" in r.error
+    assert (repo / "AGENTS.md").is_symlink()
+
+    # 2. P1 regression: missing remote base branch must fail closed BEFORE pushing any local commits
+    bare2 = tmp_path / "origin-other.git"
+    _git(tmp_path, "init", "--bare", str(bare2))
+    other = tmp_path / "other-init"
+    _git(tmp_path, "clone", str(bare2), str(other))
+    _git(other, "config", "user.name", "Test")
+    _git(other, "config", "user.email", "test@example.com")
+    (other / "README.md").write_text("other\n")
+    _git(other, "add", ".")
+    _git(other, "commit", "-m", "other")
+    _git(other, "push", "-u", "origin", "HEAD:other")
+
+    repo_missing = tmp_path / "missing-base"
+    repo_missing.mkdir()
+    _git(repo_missing, "init", "-b", "main")
+    _git(repo_missing, "config", "user.name", "Test")
+    _git(repo_missing, "config", "user.email", "test@example.com")
+    _git(repo_missing, "remote", "add", "origin", str(bare2))
+    (repo_missing / "CLAUDE.md").write_text("# Old\n")
+    (repo_missing / "private.txt").write_text("unpublished\n")
+    _git(repo_missing, "add", ".")
+    _git(repo_missing, "commit", "-m", "private local main")
+
+    for dry in (True, False):
+        r2 = open_statement_pr(repo_missing, base_branch="main", dry_run=dry)
+        assert r2.error and "was not found on origin" in r2.error
+    refs = subprocess.check_output(
+        ["git", "-C", str(bare2), "for-each-ref", "--format=%(refname:short)"], text=True
+    ).splitlines()
+    assert refs == ["other"]

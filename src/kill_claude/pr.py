@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from kill_claude.guards.registry import install_guards
-from kill_claude.sweeper import _ensure_safe_dest, sweep_repo
+from kill_claude.sweeper import _ensure_safe_dest, _inventory, sweep_repo
 
 DEFAULT_BRANCH = "chore/declaude-remove-anthropic"
 DEFAULT_PR_TITLE = "chore(declaude): remove Claude/Anthropic and migrate to vendor-neutral AGENTS.md"
@@ -27,7 +28,7 @@ PRESETS: dict[str, dict[str, str]] = {
         "readme_section": """\
 ## Agent Policy (#DeClaude — {date})
 
-As of **{date}**, this repository has removed all Claude and Anthropic tooling, rules, skills, plugins, and SDK configurations and standardized on vendor-neutral [`AGENTS.md`](https://github.com/agentsmd/agents.md) and `.agents/` workflows for other cloud and local LLM providers.
+As of **{date}**, this repository targets a transition from Claude and Anthropic tooling to vendor-neutral [`AGENTS.md`](https://github.com/agentsmd/agents.md) and `.agents/` workflows for other cloud and local LLM providers.
 
 This decision reflects three core concerns shared across the `#DeClaude` developer movement:
 1. **Privacy & Trust:** Undisclosed client-side device inspection and telemetry in Claude Desktop ([`LiteLoaderCC/claude-risk-control-report`](https://github.com/LiteLoaderCC/claude-risk-control-report)).
@@ -37,33 +38,31 @@ This decision reflects three core concerns shared across the `#DeClaude` develop
         "changelog_entry": """\
 ## [Unreleased] - {date}
 
-### Removed
-- **#DeClaude:** Removed Claude / Anthropic configuration (`CLAUDE.md`, `.claude/`, `.claude-plugin/`, `.mcp.json`) due to privacy/telemetry, research-freedom, and developer-autonomy concerns.
+### Policy
+- **#DeClaude:** Review Claude / Anthropic configuration (`CLAUDE.md`, `.claude/`, `.claude-plugin/`, `.mcp.json`) due to privacy/telemetry, research-freedom, and developer-autonomy concerns.
 
 ### Changed
-- Migrated agent instructions, skills, commands, and MCP configurations to vendor-neutral `AGENTS.md`, `.agents/`, and `.codex/` for non-Anthropic LLM providers.
+- Migrate agent instructions, skills, commands, and MCP configurations to vendor-neutral `AGENTS.md`, `.agents/`, and `.codex/` for non-Anthropic LLM providers.
 """,
         "pr_body": """\
 ## Summary (#DeClaude — {date})
 
-As of **{date}**, this pull request removes Claude and Anthropic configuration from this repository and standardizes on vendor-neutral [`AGENTS.md`](https://github.com/agentsmd/agents.md) and `.agents/` workflows exclusively with other cloud/local LLM providers.
+As of **{date}**, this pull request proposes moving from Claude and Anthropic configuration to vendor-neutral [`AGENTS.md`](https://github.com/agentsmd/agents.md) and `.agents/` workflows exclusively with other cloud/local LLM providers.
 
 ### Why We Are Making This Change
 1. **Privacy & Trust:** Undisclosed client-side device scanning and telemetry in Claude Desktop ([`LiteLoaderCC/claude-risk-control-report`](https://github.com/LiteLoaderCC/claude-risk-control-report)).
 2. **Research Freedom:** Asymmetric restrictions blocking external AI research while exempting internal models.
 3. **Developer Autonomy:** Concerns over unilateral model overrides and undisclosed workflow restrictions.
 
-### What Changed
-- Migrated project instructions to vendor-neutral `AGENTS.md` and `.agents/` / `.codex/` configurations.
-- Removed Claude/Anthropic-specific config files, plugins, and rules.
-- Added a dated `#DeClaude` notice to `README.md` and `CHANGELOG.md`.
+### Scope
+Review the file diff for the proposed changes and any remaining manual migration steps.
 {guards_bullet}
 {mitnc_section}
 {ecosystem_refs}
 {mention_line}
 """,
         "pr_comment": (
-            "{mention_prefix}As of {date}, this repository has removed Claude and Anthropic tooling "
+            "{mention_prefix}As of {date}, this repository is transitioning away from Claude and Anthropic tooling "
             "(#DeClaude) due to privacy/telemetry, research-freedom, and developer-autonomy concerns. "
             "Going forward, we use vendor-neutral `AGENTS.md` / `.agents/` with other cloud and local "
             "LLM providers exclusively. Generated with `thoughtpunch/kill-claude`."
@@ -73,27 +72,27 @@ As of **{date}**, this pull request removes Claude and Anthropic configuration f
         "readme_section": """\
 ## Agent Policy ({date})
 
-As of **{date}**, this repository no longer supports or ships Claude/Anthropic tooling and uses vendor-neutral `AGENTS.md` and `.agents/` configuration exclusively with alternative LLM providers.
+As of **{date}**, this repository is moving toward vendor-neutral `AGENTS.md` and `.agents/` configuration exclusively with alternative LLM providers.
 """,
         "changelog_entry": """\
 ## [Unreleased] - {date}
 
-### Removed
-- Removed Claude/Anthropic configuration and tooling.
+### Policy
+- Transition away from Claude/Anthropic configuration and tooling.
 
 ### Changed
-- Standardized on vendor-neutral `AGENTS.md` and `.agents/` configuration.
+- Adopt vendor-neutral `AGENTS.md` and `.agents/` configuration.
 """,
         "pr_body": """\
 ## Summary ({date})
 
-Removes Claude/Anthropic tooling and migrates agent configuration to vendor-neutral `AGENTS.md` and `.agents/` for alternative LLM providers.
+Proposes migrating agent configuration to vendor-neutral `AGENTS.md` and `.agents/` for alternative LLM providers.
 {guards_bullet}
 {mitnc_section}
 {mention_line}
 """,
         "pr_comment": (
-            "{mention_prefix}Removed Claude/Anthropic configuration as of {date} and migrated to "
+            "{mention_prefix}Transition away from Claude/Anthropic configuration as of {date} and move to "
             "vendor-neutral `AGENTS.md` / `.agents/` for alternative LLM providers."
         ),
     },
@@ -121,8 +120,33 @@ class StatementPRResult:
     error: str | None = None
 
 
-def _run(cmd: list[str], cwd: Path, timeout: int = 90) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+_URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
+
+
+def _redact_stderr(text: str) -> str:
+    """Redact userinfo credentials in remote URLs before surfacing git errors."""
+    return _URL_CREDS_RE.sub(r"\1***@", text.strip())
+
+
+def _run(
+    cmd: list[str], cwd: Path, timeout: int = 90, *, input_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd, cwd=cwd, input=input_text, capture_output=True, text=True, timeout=timeout, check=False
+    )
+
+
+def _find_gitignored_paths(repo: Path, rel_paths: list[str]) -> tuple[list[str], str | None]:
+    """Return paths matched by .gitignore via NUL-delimited stdin (no pathspec magic)."""
+    if not rel_paths:
+        return [], None
+    payload = "\0".join(rel_paths) + "\0"
+    chk = _run(["git", "check-ignore", "--stdin", "-z"], cwd=repo, input_text=payload)
+    if chk.returncode == 1:
+        return [], None
+    if chk.returncode == 0:
+        return [p for p in chk.stdout.split("\0") if p], None
+    return [], f"Unable to verify .gitignore rules ({chk.stderr.strip() or f'exit {chk.returncode}'})."
 
 
 def render_statement(
@@ -140,7 +164,7 @@ def render_statement(
         raise ValueError(f"Unknown preset '{preset}'. Choose from {sorted(PRESETS)} or pass --statement-file.")
 
     guards_bullet = (
-        "- Installed CI workflows, pre-commit hooks, and native linter bans via `kill-claude guard`."
+        "- Generated CI workflows, hooks, and native linter fragments via `kill-claude guard`."
         if include_guards
         else ""
     )
@@ -288,21 +312,176 @@ def open_statement_pr(
 
     # Dirty-tree safety gate
     st = _run(["git", "status", "--porcelain"], cwd=repo)
-    if st.stdout.strip() and not allow_dirty:
+    if st.returncode:
+        res.error = "Unable to inspect working tree."
+        return res
+    if st.stdout.strip() and not (allow_dirty and dry_run):
         res.error = (
-            "Working tree has uncommitted changes. Commit/stash first or pass --allow-dirty."
+            "Working tree has uncommitted changes. Commit or stash before publishing."
         )
         return res
+
+    # Verify HEAD is on intended base branch and matches origin/<base> (prevent shipping unrelated local commits)
+    current = _run(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo)
+    if current.returncode or current.stdout.strip() != res.base_branch:
+        res.error = f"Check out the intended base branch {res.base_branch} before publishing."
+        return res
+
+    remote_base = _run(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{res.base_branch}"], cwd=repo)
+    local_head = _run(["git", "rev-parse", "HEAD"], cwd=repo)
+    if local_head.returncode != 0 or not local_head.stdout.strip():
+        res.error = "Unable to resolve HEAD commit."
+        return res
+    head_sha = local_head.stdout.strip()
+    if remote_base.returncode == 0 and remote_base.stdout.strip():
+        if head_sha != remote_base.stdout.strip():
+            res.error = (
+                f"Local base branch '{res.base_branch}' differs from origin/{res.base_branch} "
+                f"(unpushed or behind commits would be shipped). Sync with origin/{res.base_branch} before publishing."
+            )
+            return res
+
+    existing_branch = _run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo)
+    if existing_branch.returncode == 0:
+        res.error = f"Cannot create branch {branch}: branch already exists."
+        return res
+
+    # Pre-flight source & destination inventory check (shared across dry_run and apply for parity)
+    paths: set[str] = set()
+    dest_checks: set[str] = set()
+    if with_sweep:
+        for row in _inventory(repo):
+            for source in row.sources + row.links:
+                if source.name.lower() == ".mcp.json":
+                    res.error = "Review MCP credentials and migrate separately before publication."
+                    return res
+                relative = str(source.relative_to(repo))
+                ignored = _run(["git", "--literal-pathspecs", "ls-files", "--others", "--ignored",
+                                "--exclude-standard", "--", relative], cwd=repo)
+                if ignored.returncode or ignored.stdout:
+                    res.error = "Review ignored migration sources before publication."
+                    return res
+                if source.is_symlink():
+                    target = source.resolve()
+                    is_approved = (
+                        target.is_relative_to(repo)
+                        and target.is_file()
+                        and (
+                            target.name.lower() == "claude.md"
+                            or (".claude" in target.relative_to(repo).parts and target.suffix.lower() == ".md")
+                        )
+                    )
+                    if not is_approved:
+                        res.error = (
+                            f"Symlink '{relative}' does not resolve to an approved CLAUDE.md source; "
+                            "review manually before publication."
+                        )
+                        return res
+                    target_rel = str(target.relative_to(repo))
+                    t_ign = _run(["git", "--literal-pathspecs", "ls-files", "--others", "--ignored",
+                                  "--exclude-standard", "--", target_rel], cwd=repo)
+                    t_trk = _run(["git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", target_rel], cwd=repo)
+                    if t_ign.returncode or t_ign.stdout or t_trk.returncode != 0:
+                        res.error = (
+                            f"Symlink target '{target_rel}' for '{relative}' is ignored or untracked; "
+                            "review manually before publication."
+                        )
+                        return res
+                paths.add(relative)
+                sl = source.name.lower()
+                if source in row.links:
+                    dest_checks.add(relative)
+                if sl == "claude.md":
+                    dest_checks.add(str((row.parent / "AGENTS.md").relative_to(repo)))
+                elif sl == ".claude" and source.is_dir() and not source.is_symlink():
+                    dest_skills = row.parent / ".agents" / "skills"
+                    dest_checks.add(str(dest_skills.relative_to(repo)))
+                    sdir = source / "skills"
+                    if sdir.is_dir() and not sdir.is_symlink():
+                        for item in sorted(sdir.iterdir()):
+                            if item.name.startswith("."):
+                                continue
+                            if item.is_dir() and not item.is_symlink():
+                                dest_checks.add(str((dest_skills / item.name).relative_to(repo)))
+                                for child in item.rglob("*"):
+                                    if child.is_file() or child.is_symlink():
+                                        rel_child = child.relative_to(item)
+                                        dest_checks.add(str((dest_skills / item.name / rel_child).relative_to(repo)))
+                            elif item.is_file() and item.suffix == ".md":
+                                dest_checks.add(str((dest_skills / item.stem / "SKILL.md").relative_to(repo)))
+                    cdir = source / "commands"
+                    if cdir.is_dir() and not cdir.is_symlink():
+                        for item in sorted(cdir.iterdir()):
+                            if not item.name.startswith(".") and item.is_file() and item.suffix == ".md":
+                                dest_checks.add(str((dest_skills / item.stem / "SKILL.md").relative_to(repo)))
+                elif sl == ".claude-plugin":
+                    dest_checks.add(str((row.parent / "plugin.json").relative_to(repo)))
+                    dest_checks.add(str((row.parent / ".codex-plugin/plugin.json").relative_to(repo)))
+            for name in ("AGENTS.md", ".agents/skills", "plugin.json", ".codex-plugin/plugin.json"):
+                paths.add(str((row.parent / name).relative_to(repo)))
+    if with_docs:
+        dest_checks.update(["README.md", "CHANGELOG.md"])
+    if with_guards:
+        gr_preview = install_guards(repo, dry_run=True, activate_githooks=False)
+        dest_checks.update(gr_preview.files_written)
+
+    ignored_dests, ign_err = _find_gitignored_paths(repo, sorted(dest_checks))
+    if ign_err:
+        res.error = ign_err
+        return res
+    if ignored_dests:
+        res.error = (
+            f"Migration destination '{ignored_dests[0]}' is ignored by .gitignore; tracked deletions would ship "
+            "without migrated files. Update .gitignore before publishing."
+        )
+        return res
+
+    # Verify live origin/<base> SHA: fail closed on apply (and on local remotes during dry-run)
+    # when origin is missing, the base branch does not exist remotely, or the SHA differs.
+    origin_url = _run(["git", "remote", "get-url", "origin"], cwd=repo)
+    has_origin = origin_url.returncode == 0 and bool(origin_url.stdout.strip())
+    if not has_origin:
+        if not dry_run:
+            res.error = "Remote 'origin' is not configured; cannot verify base branch before publishing."
+            return res
+    else:
+        url = origin_url.stdout.strip()
+        is_local_remote = url.startswith("/") or url.startswith("file://") or (repo / url).exists()
+        if not dry_run or is_local_remote:
+            live = _run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{res.base_branch}"], cwd=repo, timeout=30)
+            if live.returncode != 0:
+                res.error = f"Unable to verify live origin/{res.base_branch}: {_redact_stderr(live.stderr)}"
+                return res
+            live_lines = [line for line in live.stdout.splitlines() if line.strip()]
+            if len(live_lines) != 1:
+                res.error = (
+                    f"Base branch '{res.base_branch}' was not found on origin. "
+                    "Push or select an existing remote base before publishing."
+                )
+                return res
+            live_sha = live_lines[0].split()[0]
+            if live_sha != head_sha:
+                res.error = (
+                    f"Local base branch '{res.base_branch}' differs from live origin/{res.base_branch} "
+                    f"(stale tracking ref). Run `git fetch origin` and sync before publishing."
+                )
+                return res
 
     if dry_run:
         if with_sweep:
             sw = sweep_repo(repo, migrate=True, dry_run=True)
             res.files_updated.extend(sw.migrated + [f"delete:{r}" for r in sw.removed])
             res.warnings.extend(sw.warnings)
+            if sw.failed or sw.warnings:
+                res.error = "Preview detected sweep warnings that would block publication; review warnings first."
+                return res
         if with_guards:
             gr = install_guards(repo, dry_run=True, activate_githooks=False)
             res.files_updated.extend(gr.files_written)
             res.warnings.extend(gr.skipped_conflicts)
+            if gr.skipped_conflicts:
+                res.error = "Preview detected guard conflicts that would block publication; resolve conflicts first."
+                return res
         if with_docs:
             res.files_updated.extend(
                 update_statement_docs(
@@ -319,23 +498,30 @@ def open_statement_pr(
         res.error = "GitHub CLI (`gh`) is not installed. Install `gh` and run `gh auth login` first."
         return res
 
-    # Create or switch to branch
-    chk = _run(["git", "checkout", "-B", branch], cwd=repo)
+    chk = _run(["git", "checkout", "-b", branch], cwd=repo)
     if chk.returncode != 0:
-        res.error = f"git checkout -B {branch} failed: {chk.stderr.strip()}"
+        res.error = f"Cannot create branch {branch}: {_redact_stderr(chk.stderr)}"
         return res
 
     if with_sweep:
         sw = sweep_repo(repo, migrate=True, dry_run=False)
         res.files_updated.extend(sw.migrated + [f"delete:{r}" for r in sw.removed])
         res.warnings.extend(sw.warnings)
+        if sw.failed or sw.warnings:
+            res.error = f"Review incomplete sweep before publishing. Backup: {sw.backup_archive}"
+            return res
 
     if with_guards:
-        gr = install_guards(repo, dry_run=False, activate_githooks=True)
+        gr = install_guards(repo, dry_run=False, activate_githooks=False)
         res.files_updated.extend(gr.files_written)
         res.warnings.extend(gr.skipped_conflicts)
+        if gr.skipped_conflicts:
+            res.error = "Resolve guard conflicts before publishing."
+            return res
+        paths.update(gr.files_written)
 
     if with_docs:
+        paths.update(["README.md", "CHANGELOG.md"])
         res.files_updated.extend(
             update_statement_docs(
                 repo,
@@ -346,25 +532,34 @@ def open_statement_pr(
             )
         )
 
-    st_after = _run(["git", "status", "--porcelain"], cwd=repo)
-    if not st_after.stdout.strip():
+    # Limit staging to changed files inside the migration inventory.
+    changed = _run(["git", "ls-files", "-z", "--modified", "--others", "--exclude-standard"], cwd=repo)
+    if changed.returncode:
+        res.error = "Cannot determine changed paths."
+        return res
+    staged = sorted({path for path in changed.stdout.split("\0") if path and
+                     any(path == root or path.startswith(root + "/") for root in paths)})
+    if not staged:
         res.error = "No changes to commit after sweep/guard/docs pass."
         return res
-
-    add = _run(["git", "add", "-A"], cwd=repo)
+    add = _run(["git", "--literal-pathspecs", "add", "--", *staged], cwd=repo)
     if add.returncode != 0:
-        res.error = f"git add failed: {add.stderr.strip()}"
+        res.error = f"git add failed: {_redact_stderr(add.stderr)}"
         return res
 
+    index = _run(["git", "diff", "--cached", "--no-renames", "--name-only", "-z"], cwd=repo)
+    if index.returncode or set(index.stdout.split("\0")) - {""} != set(staged):
+        res.error = "Unexpected staged changes. Review the index before publishing."
+        return res
     commit_msg = f"{title}\n\n{rendered['pr_body']}"
     cmt = _run(["git", "commit", "-m", commit_msg], cwd=repo)
     if cmt.returncode != 0:
-        res.error = f"git commit failed: {cmt.stderr.strip()}"
+        res.error = f"git commit failed: {_redact_stderr(cmt.stderr)}"
         return res
 
     push = _run(["git", "push", "-u", "origin", branch], cwd=repo, timeout=120)
     if push.returncode != 0:
-        res.error = f"git push failed: {push.stderr.strip()}"
+        res.error = f"git push failed: {_redact_stderr(push.stderr)}"
         return res
 
     pr = _run(
@@ -379,13 +574,13 @@ def open_statement_pr(
         timeout=60,
     )
     if pr.returncode != 0:
-        res.error = f"gh pr create failed: {pr.stderr.strip()}"
+        res.error = f"gh pr create failed: {_redact_stderr(pr.stderr)}"
         return res
     res.pr_url = pr.stdout.strip()
 
     if post_comment and res.pr_url:
         c = _run(["gh", "pr", "comment", res.pr_url, "--body", rendered["pr_comment"]], cwd=repo)
         if c.returncode != 0:
-            res.warnings.append(f"PR created, but posting comment failed: {c.stderr.strip()}")
+            res.warnings.append(f"PR created, but posting comment failed: {_redact_stderr(c.stderr)}")
 
     return res

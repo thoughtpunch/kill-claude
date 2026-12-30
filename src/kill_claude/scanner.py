@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from kill_claude.guards import TOP_20_STACKS, generate_universal_guards
 from kill_claude.patterns import (
     BANNED_COMMIT_CHECK_RE,
     BANNED_CONTENT_PATTERNS,
     BANNED_DIRNAMES,
     BANNED_FILENAMES,
+    HISTORY_BANNED_PATH_REGEX,
     MACHINE_TRACE_PATHS,
     PRUNE_DIRS,
 )
@@ -40,8 +45,10 @@ class ScanReport:
     mcp_files: list[str] = field(default_factory=list)
     reverse_symlinks: list[str] = field(default_factory=list)
     content_matches: list[ContentMatch] = field(default_factory=list)
+    informational_matches: list[ContentMatch] = field(default_factory=list)
     history_hits: list[HistoryHit] = field(default_factory=list)
     machine_traces: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
     @property
     def is_clean(self) -> bool:
@@ -53,6 +60,7 @@ class ScanReport:
             or self.content_matches
             or self.history_hits
             or self.machine_traces
+            or self.errors
         )
 
     @property
@@ -74,21 +82,45 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset({
     ".swift", ".ex", ".exs", ".c", ".cc", ".cpp", ".h", ".hpp", ".dart",
     ".sh", ".bash", ".zsh", ".tf", ".tfvars", ".hcl", ".yml", ".yaml",
     ".json", ".toml", ".xml", ".gradle", ".props", ".csproj", ".gemspec",
-    ".md", ".txt", ".env", ".example", ".dockerfile",
+    ".md", ".mdx", ".rst", ".adoc", ".txt", ".env", ".example", ".dockerfile",
 })
 
 TEXT_FILENAMES: frozenset[str] = frozenset({
     "dockerfile", "makefile", "gemfile", "rakefile", "cmakelists.txt",
     "package.json", "pyproject.toml", "cargo.toml", "go.mod", "pom.xml",
+    "pipfile", "pipfile.lock",
+    ".gitignore", "go.sum", "readme", "license", "copying", "notice",
+    "changelog", "contributing", "security", "code_of_conduct",
     "composer.json", "pubspec.yaml", "mix.exs", "package.swift",
 })
 
 
+DOC_PROSE_EXTENSIONS: frozenset[str] = frozenset({".md", ".mdx", ".rst", ".adoc"})
+DOC_PROSE_PREFIXES: tuple[str, ...] = ("readme", "changelog", "license", "copying", "notice", "contributing")
+AGENT_DOC_FILENAMES: frozenset[str] = frozenset({"agents.md", "agents.override.md", "gemini.md", "skill.md"})
+
+
+def _is_informational_doc(path: Path) -> bool:
+    """Return True for prose documentation files where bare Claude/Anthropic mentions are informational."""
+    name_l = path.name.lower()
+    if name_l in AGENT_DOC_FILENAMES:
+        return False
+    suffix_l = path.suffix.lower()
+    if suffix_l in DOC_PROSE_EXTENSIONS:
+        return True
+    if suffix_l in {"", ".txt"} and name_l.startswith(DOC_PROSE_PREFIXES):
+        return True
+    return False
+
+
 def _is_scannable_text(path: Path) -> bool:
     name_l = path.name.lower()
-    if name_l in TEXT_FILENAMES:
+    suffix_l = path.suffix.lower()
+    if name_l.startswith((".env", "requirements")) or name_l.endswith(".lock") or name_l in TEXT_FILENAMES:
         return True
-    if path.suffix.lower() in TEXT_EXTENSIONS:
+    if suffix_l in {"", ".txt"} and name_l.startswith(DOC_PROSE_PREFIXES):
+        return True
+    if suffix_l in TEXT_EXTENSIONS:
         return True
     return False
 
@@ -102,20 +134,28 @@ def scan_repo(
     """Scan a repository directory (read-only) for Claude/Anthropic traces."""
     root = root.resolve()
     report = ScanReport(root=root)
+    generated = {name: content for name, (content, _) in generate_universal_guards().items()}
+    generated.update({guard.output_path: guard.content for guard in TOP_20_STACKS})
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    if not root.is_dir():
+        report.errors.append("Scan root is not a directory")
+        return report
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda exc: report.errors.append(str(exc))):
         p = Path(dirpath)
-        # Do not descend into nested git repos unless scanning root itself
-        if p != root and (p / ".git").exists():
-            dirnames[:] = []
-            continue
+        if include_history and (p / ".git").exists():
+            hits = scan_git_history(p, errors=report.errors)
+            for hit in hits:
+                if p != root:
+                    hit.detail = f"{p.relative_to(root)}: {hit.detail}"
+                report.history_hits.append(hit)
 
         # Record banned directories before pruning them
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             if d in PRUNE_DIRS:
                 continue
-            if d in BANNED_DIRNAMES:
+            if d.lower() in BANNED_DIRNAMES:
                 report.banned_dirs.append(str((p / d).relative_to(root)))
                 continue
             kept_dirs.append(d)
@@ -147,42 +187,58 @@ def scan_repo(
 
             try:
                 if fpath.stat().st_size > max_file_bytes:
+                    report.errors.append(f"Skipped oversized file: {rel}")
                     continue
                 text = fpath.read_text(encoding="utf-8", errors="ignore")
             except OSError:
+                report.errors.append(f"Unable to read: {rel}")
                 continue
 
-            # Skip kill-claude's own pattern definitions if dogfooding
-            if rel.endswith("kill_claude/patterns.py"):
+            # Only exact copies of generated policy files are exempt.
+            if generated.get(rel) == text:
                 continue
 
             for idx, line in enumerate(text.splitlines(), start=1):
+                if (fpath.name.lower().startswith("requirements") or fpath.name.lower() in
+                        {"pyproject.toml", "uv.lock", "poetry.lock", "pipfile", "pipfile.lock"}):
+                    if re.search(r'(?i)(?:^\s*|["\'])(?:anthropic|claude-agent-sdk|langchain-anthropic)(?:["\']|[<>=!~;\[\s]|$)', line):
+                        report.content_matches.append(ContentMatch(rel, idx, "anthropic_py_dependency", "<REDACTED source content>"))
+
                 for rule_name, regex in BANNED_CONTENT_PATTERNS:
                     if regex.search(line):
-                        snippet = line.strip()[:120]
-                        if rule_name == "anthropic_api_key":
-                            snippet = "<REDACTED sk-ant-...>"
-                        report.content_matches.append(
-                            ContentMatch(path=rel, line_no=idx, rule=rule_name, snippet=snippet)
-                        )
+                        snippet = "<REDACTED source content>"
+                        match = ContentMatch(path=rel, line_no=idx, rule=rule_name, snippet=snippet)
+                        if rule_name == "claude_reference" and _is_informational_doc(fpath):
+                            report.informational_matches.append(match)
+                        else:
+                            report.content_matches.append(match)
 
-    if include_history and (root / ".git").exists():
-        report.history_hits.extend(scan_git_history(root))
 
     return report
 
 
-def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
+def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list[str] | None = None) -> list[HistoryHit]:
     """Inspect git history for Claude commit trailers and historical banned paths."""
     hits: list[HistoryHit] = []
     if not (root / ".git").exists():
         return hits
 
+    refs = subprocess.run(
+        ["git", "-C", str(root), "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads/claude/"],
+        capture_output=True, text=True, errors="replace", check=False,
+    )
+    if refs.returncode and errors is not None:
+        errors.append("Unable to inspect branch names")
+    for line in refs.stdout.splitlines():
+        sha, _, branch = line.partition(" ")
+        hits.append(HistoryHit(commit=sha[:10], kind="branch", detail=branch))
+
     # 1. Commit messages mentioning Claude co-authorship / generation
     proc = subprocess.run(
-        ["git", "-C", str(root), "log", "--all", f"-n{max_commits}", "--format=%H%x1f%B%x1e"],
+        ["git", "-C", str(root), "log", "--all", *([f"-n{max_commits}"] if max_commits is not None else []), "--format=%H%x1f%an%x1f%cn%x1f%B%x1e"],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
     )
     if proc.returncode == 0:
@@ -190,37 +246,75 @@ def scan_git_history(root: Path, max_commits: int = 5000) -> list[HistoryHit]:
             record = record.strip()
             if not record or "\x1f" not in record:
                 continue
-            sha, msg = record.split("\x1f", 1)
+            fields = record.split("\x1f", 3)
+            if len(fields) != 4:
+                continue
+            sha, author, committer, msg = fields
+            if "claude[bot]" in (author.lower(), committer.lower()):
+                hits.append(HistoryHit(commit=sha[:10], kind="bot_identity", detail="Claude bot identity"))
             m = BANNED_COMMIT_CHECK_RE.search(msg)
             if m:
-                hits.append(HistoryHit(commit=sha[:10], kind="commit_message", detail=m.group(0)))
+                hits.append(HistoryHit(commit=sha[:10], kind="commit_message", detail="Matched prohibited attribution"))
+
+    elif errors is not None:
+        errors.append("Unable to inspect Git commit history")
+
+    # Git performs the diff search locally. Return only commit identifiers.
+    # 1a. Unconditional API key check across ALL paths (generated guard files only hold regexes, never real keys).
+    seen_content_oids: set[str] = set()
+    key_content = subprocess.run(
+        ["git", "-C", str(root), "log", "--all", "--format=%H", "--no-ext-diff",
+         "--no-textconv", "--diff-filter=AM", "-G",
+         r"sk-ant-(api|admin|oat)[A-Za-z0-9_-]{10,}"],
+        capture_output=True, check=False,
+    )
+    if key_content.returncode and errors is not None:
+        errors.append("Unable to inspect historical credentials")
+    for oid in key_content.stdout.decode("ascii", errors="replace").splitlines():
+        if oid and oid not in seen_content_oids:
+            seen_content_oids.add(oid)
+            hits.append(HistoryHit(commit=oid[:10], kind="historical_content",
+                                   detail="Review historical credential, workflow or endpoint reference"))
+
+    # 1b. Non-key workflow/endpoint/env references (exclude only exact managed guard paths, not arbitrary .githooks/*).
+    content = subprocess.run(
+        ["git", "-C", str(root), "log", "--all", "--format=%H", "--no-ext-diff",
+         "--no-textconv", "--diff-filter=AM", "-G",
+         r"ANTHROPIC_API_KEY|CLAUDE_CODE_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|api\.anthropic\.com",
+         "--", ":!.kill-claude/*", ":!.githooks/pre-commit", ":!.githooks/commit-msg",
+         ":!.github/workflows/block-anthropic.yml", ":!.gitlab/ci/block-anthropic.yml"],
+        capture_output=True, check=False,
+    )
+    if content.returncode and errors is not None:
+        errors.append("Unable to inspect historical content")
+    for oid in content.stdout.decode("ascii", errors="replace").splitlines():
+        if oid and oid not in seen_content_oids:
+            seen_content_oids.add(oid)
+            hits.append(HistoryHit(commit=oid[:10], kind="historical_content",
+                                   detail="Review historical credential, workflow or endpoint reference"))
 
     # 2. Historical paths matching CLAUDE.md / .claude / .claude-plugin
     proc_p = subprocess.run(
         [
-            "git", "-C", str(root), "log", "--all", "--diff-filter=A",
-            "--name-only", "--format=%H", "--",
-            "*CLAUDE.md", "*CLAUDE.local.md", "*.claude*", "*.claude-plugin*",
+            "git", "-C", str(root), "log", "--all", "--diff-filter=A", "--no-renames",
+            "--name-only", "-z", "--format=%x00%H", "--",
+            ":(icase,glob)**/CLAUDE.md", ":(icase,glob)**/CLAUDE.local.md",
+            ":(icase,glob)**/.claudeignore", ":(icase,glob)**/.claude/**",
+            ":(icase,glob)**/.claude-plugin/**",
         ],
         capture_output=True,
-        text=True,
         check=False,
     )
     if proc_p.returncode == 0:
-        current_sha = ""
-        seen_paths: set[tuple[str, str]] = set()
-        for line in proc_p.stdout.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            if len(s) == 40 and all(c in "0123456789abcdef" for c in s):
-                current_sha = s[:10]
-            elif current_sha:
-                key = (current_sha, s)
-                if key not in seen_paths:
-                    seen_paths.add(key)
-                    hits.append(HistoryHit(commit=current_sha, kind="banned_path", detail=s))
+        # With -z and a leading NUL in the format, only commits have a double delimiter.
+        for record in os.fsdecode(proc_p.stdout).removeprefix("\0").split("\0\0"):
+            sha, _, paths = record.partition("\0")
+            for path in paths.removeprefix("\n").split("\0"):
+                if path and re.search(HISTORY_BANNED_PATH_REGEX, path):
+                    hits.append(HistoryHit(commit=sha[:10], kind="banned_path", detail=path))
 
+    elif errors is not None:
+        errors.append("Unable to inspect Git historical paths")
     return hits
 
 
@@ -238,4 +332,23 @@ def scan_machine(home_override: Path | None = None) -> list[str]:
             candidate = Path(raw)
         if candidate.exists() or candidate.is_symlink():
             found.append(str(candidate))
+    return found + review_only_machine_paths(home, include_keychain=home_override is None)
+
+
+def review_only_machine_paths(home: Path, *, include_keychain: bool = False) -> list[str]:
+    """Surface possible alternate profiles and OS credential entries without authorizing removal."""
+    found = []
+    for pattern in (".claude-*", ".vscode/extensions/anthropic.claude-code-*"):
+        for path in sorted(home.glob(pattern)):
+            if str(path) not in found:
+                found.append(str(path))
+    if include_keychain and sys.platform == "darwin" and shutil.which("security"):
+        # Metadata-only existence check (never pass -w to print secrets).
+        proc = subprocess.run(
+            ["security", "find-generic-password", "-s", "Claude Code-credentials"],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            found.append("keychain:Claude Code-credentials")
     return found
