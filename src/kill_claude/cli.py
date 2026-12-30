@@ -84,29 +84,32 @@ def scan(path: Path, no_history: bool, machine: bool, as_json: bool) -> None:
 @click.option("--apply", is_flag=True, help="Apply changes (default is dry-run preview).")
 @click.option("--no-migrate", is_flag=True, help="Delete Claude configs without migrating to AGENTS.md/.agents/.codex.")
 @click.option("--force-delete", is_flag=True, help="Remove .claude/ and .mcp.json even when unmigrated files or conflicts remain.")
-@click.option("--machine", is_flag=True, help="Archive and remove local machine traces (~/.claude*, Claude Desktop).")
-@click.option("--include-apps", is_flag=True, help="Also remove /Applications/Claude.app during --machine cleanup.")
+@click.option("--machine", is_flag=True, help="Also archive and remove local machine traces (~/.claude*, Claude Desktop).")
+@click.option("--machine-only", is_flag=True, help="Clean local machine traces ONLY without touching the repository path.")
+@click.option("--include-apps", is_flag=True, help="Also remove /Applications/Claude.app during machine cleanup (note: .app bundles are not archived).")
 def sweep(
     path: Path,
     apply: bool,
     no_migrate: bool,
     force_delete: bool,
     machine: bool,
+    machine_only: bool,
     include_apps: bool,
 ) -> None:
     """Migrate to vendor-neutral AGENTS.md and remove all Claude/Anthropic traces."""
     dry_run = not apply
-    res = sweep_repo(path, migrate=not no_migrate, dry_run=dry_run, force_delete=force_delete)
     mode = "DRY-RUN" if dry_run else "APPLIED"
-    console.print(f"[bold cyan]Repo sweep ({mode}):[/bold cyan] {res.root}")
-    for m in res.migrated:
-        console.print(f"  [green]MIGRATE[/green] {m}")
-    for r in res.removed:
-        console.print(f"  [red]REMOVE [/red] {r}")
-    for w in res.warnings:
-        console.print(f"  [yellow]WARN   [/yellow] {w}")
+    if not machine_only:
+        res = sweep_repo(path, migrate=not no_migrate, dry_run=dry_run, force_delete=force_delete)
+        console.print(f"[bold cyan]Repo sweep ({mode}):[/bold cyan] {res.root}")
+        for m in res.migrated:
+            console.print(f"  [green]MIGRATE[/green] {m}")
+        for r in res.removed:
+            console.print(f"  [red]REMOVE [/red] {r}")
+        for w in res.warnings:
+            console.print(f"  [yellow]WARN   [/yellow] {w}")
 
-    if machine:
+    if machine or machine_only:
         mres = sweep_machine(dry_run=dry_run, include_apps=include_apps)
         console.print(f"[bold cyan]Machine sweep ({mode}):[/bold cyan] backup={mres.backup_archive}")
         for m in mres.migrated:

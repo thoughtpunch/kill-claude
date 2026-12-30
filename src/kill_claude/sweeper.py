@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tarfile
+import tomllib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -123,8 +124,15 @@ def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResul
         result.warnings.append(f"Invalid JSON in {mcp_file.relative_to(root)} (kept source): {exc}")
         return False
 
-    servers = raw.get("mcpServers", raw)
-    if not isinstance(servers, dict) or not servers:
+    if not isinstance(raw, dict):
+        result.warnings.append(f"Invalid root type in {mcp_file.relative_to(root)} (kept source)")
+        return False
+
+    servers = raw.get("mcpServers", raw) if "mcpServers" in raw else raw
+    if not isinstance(servers, dict):
+        result.warnings.append(f"Invalid mcpServers structure in {mcp_file.relative_to(root)} (kept source)")
+        return False
+    if not servers:
         return True
 
     ag_path = mcp_file.parent / ".agents" / "mcp_config.json"
@@ -140,52 +148,93 @@ def _port_mcp_json(mcp_file: Path, root: Path, dry_run: bool, result: SweepResul
     if ag_path.exists():
         try:
             ag_data = json.loads(ag_path.read_text(encoding="utf-8"))
+            if not isinstance(ag_data, dict):
+                raise ValueError("root is not a JSON object")
             ag_data.setdefault("mcpServers", {})
         except Exception as exc:
             result.warnings.append(f"Existing {ag_path.relative_to(root)} is invalid JSON (kept source): {exc}")
             return False
 
+    had_conflict = False
     for name, cfg in servers.items():
-        if isinstance(cfg, dict) and name not in ag_data["mcpServers"]:
-            entry: dict = {}
-            url = cfg.get("url") or cfg.get("serverUrl")
-            if url:
-                entry["url"] = url
-                if cfg.get("headers"):
-                    entry["headers"] = cfg["headers"]
-            elif cfg.get("command"):
-                entry["command"] = cfg["command"]
-                if cfg.get("args"):
-                    entry["args"] = cfg["args"]
-                if cfg.get("env"):
-                    entry["env"] = cfg["env"]
-            if entry:
-                ag_data["mcpServers"][name] = entry
+        if not isinstance(cfg, dict):
+            result.warnings.append(f"Non-object MCP entry '{name}' in {mcp_file.relative_to(root)} (kept source)")
+            return False
+        entry: dict = {}
+        url = cfg.get("url") or cfg.get("serverUrl")
+        if url:
+            entry["url"] = url
+            if cfg.get("headers"):
+                entry["headers"] = cfg["headers"]
+        elif cfg.get("command"):
+            entry["command"] = cfg["command"]
+            if cfg.get("args"):
+                entry["args"] = cfg["args"]
+            if cfg.get("env"):
+                entry["env"] = cfg["env"]
+        if not entry:
+            result.warnings.append(f"Unsupported MCP entry '{name}' in {mcp_file.relative_to(root)} (kept source)")
+            return False
+        if name in ag_data["mcpServers"]:
+            if ag_data["mcpServers"][name] != entry:
+                result.warnings.append(
+                    f"Conflicting MCP server '{name}' in {ag_path.relative_to(root)} (kept .mcp.json)"
+                )
+                had_conflict = True
+            continue
+        ag_data["mcpServers"][name] = entry
+
+    existing = cx_path.read_text(encoding="utf-8") if cx_path.exists() else ""
+    existing_parsed: dict = {}
+    if existing.strip():
+        try:
+            existing_parsed = tomllib.loads(existing)
+        except Exception as exc:
+            result.warnings.append(f"Existing {cx_path.relative_to(root)} is invalid TOML (kept source): {exc}")
+            return False
+    existing_cx_servers = existing_parsed.get("mcp_servers", {}) if isinstance(existing_parsed, dict) else {}
+
+    new_toml = existing
+    appended = False
+    for name, cfg in servers.items():
+        if name in existing_cx_servers:
+            # Check basic URL/command conflict
+            prev = existing_cx_servers[name]
+            src_url = cfg.get("url") or cfg.get("serverUrl")
+            src_cmd = cfg.get("command")
+            if isinstance(prev, dict) and (
+                (src_url and prev.get("url") != src_url)
+                or (src_cmd and prev.get("command") != src_cmd)
+            ):
+                result.warnings.append(
+                    f"Conflicting Codex MCP server '{name}' in {cx_path.relative_to(root)} (kept .mcp.json)"
+                )
+                had_conflict = True
+            continue
+        block = _format_codex_mcp_block(name, cfg)
+        if new_toml and not new_toml.endswith("\n\n"):
+            new_toml += "\n" if new_toml.endswith("\n") else "\n\n"
+        new_toml += block
+        appended = True
+
+    # Validate resulting TOML before writing or allowing source deletion
+    try:
+        tomllib.loads(new_toml)
+    except Exception as exc:
+        result.warnings.append(f"Generated invalid TOML for {cx_path.relative_to(root)} (kept source): {exc}")
+        return False
 
     if not dry_run:
         ag_path.parent.mkdir(parents=True, exist_ok=True)
         ag_path.write_text(json.dumps(ag_data, indent=2) + "\n", encoding="utf-8")
-    result.migrated.append(f".mcp.json -> {ag_path.relative_to(root)}")
-
-    existing = cx_path.read_text(encoding="utf-8") if cx_path.exists() else ""
-    appended = False
-    for name, cfg in servers.items():
-        if not isinstance(cfg, dict):
-            continue
-        if f"[mcp_servers.{name}]" in existing or f'[mcp_servers."{name}"]' in existing:
-            continue
-        block = _format_codex_mcp_block(name, cfg)
-        if existing and not existing.endswith("\n\n"):
-            existing += "\n" if existing.endswith("\n") else "\n\n"
-        existing += block
-        appended = True
-
-    if appended or not cx_path.exists():
-        if not dry_run:
+        if appended or not cx_path.exists():
             cx_path.parent.mkdir(parents=True, exist_ok=True)
-            cx_path.write_text(existing, encoding="utf-8")
+            cx_path.write_text(new_toml, encoding="utf-8")
+
+    result.migrated.append(f".mcp.json -> {ag_path.relative_to(root)}")
+    if appended or not cx_path.exists():
         result.migrated.append(f".mcp.json -> {cx_path.relative_to(root)}")
-    return True
+    return not had_conflict
 
 
 def sweep_repo(
@@ -210,6 +259,7 @@ def sweep_repo(
         agents_md = files_lower.get("agents.md")
 
         # STEP 1 (BEFORE removing .claude/ or CLAUDE.md): Rescue reverse symlink AGENTS.md -> *claude*
+        rescued_paths: set[Path] = set()
         if agents_md and agents_md.is_symlink():
             raw_tgt = os.readlink(agents_md)
             resolved_tgt = (agents_md.parent / raw_tgt).resolve()
@@ -223,6 +273,7 @@ def sweep_repo(
                     if not dry_run:
                         agents_md.unlink()
                         agents_md.write_text(content, encoding="utf-8")
+                    rescued_paths.add(resolved_tgt)
                     result.migrated.append(
                         f"Promoted reverse symlink {agents_md.relative_to(root)} -> real file (from {raw_tgt})"
                     )
@@ -281,11 +332,12 @@ def sweep_repo(
             if d in BANNED_DIRNAMES:
                 dir_ok = True
                 if migrate and d == ".claude":
-                    # Check for unmigrated settings/hooks files that need attention
-                    for leftover in ("settings.json", "settings.local.json", "hooks"):
-                        if (full_d / leftover).exists():
+                    # Any entry outside skills/, commands/, and already-rescued symlink targets is unmigrated
+                    handled_top = {"skills", "commands", ".DS_Store"}
+                    for entry in sorted(full_d.iterdir()):
+                        if entry.name not in handled_top and entry.resolve() not in rescued_paths:
                             result.warnings.append(
-                                f"Unmigrated {rel_d}/{leftover} requires manual review (kept {rel_d}/; pass --force-delete to remove)"
+                                f"Unmigrated {rel_d}/{entry.name} requires manual review (kept {rel_d}/; pass --force-delete to remove)"
                             )
                             dir_ok = False
 
@@ -323,7 +375,13 @@ def sweep_repo(
                     if cdir.exists() and cdir.is_dir():
                         dest_skills = p / ".agents" / "skills"
                         for item in sorted(cdir.iterdir()):
-                            if item.name.startswith(".") or item.name in ("opsx", "cospec"):
+                            if item.name.startswith("."):
+                                continue
+                            if item.is_dir():
+                                result.warnings.append(
+                                    f"Nested command directory {rel_d}/commands/{item.name}/ not auto-migrated (kept {rel_d}/; pass --force-delete to remove)"
+                                )
+                                dir_ok = False
                                 continue
                             if item.is_file() and item.suffix == ".md":
                                 try:
@@ -336,6 +394,11 @@ def sweep_repo(
                                 except Exception as exc:
                                     result.warnings.append(f"Command conversion failed for {item.name}: {exc}")
                                     dir_ok = False
+                            else:
+                                result.warnings.append(
+                                    f"Unmigrated file {rel_d}/commands/{item.name} (kept {rel_d}/)"
+                                )
+                                dir_ok = False
 
                 if migrate and d == ".claude-plugin" and (full_d / "plugin.json").exists():
                     try:
@@ -413,6 +476,7 @@ def sweep_machine(
 
     if not dry_run:
         bdir.mkdir(parents=True, exist_ok=True)
+        os.chmod(bdir, 0o700)
         with tarfile.open(archive_path, "w:gz") as tar:
             for p in removable:
                 if p.suffix == ".app" or not p.exists():
@@ -422,6 +486,7 @@ def sweep_machine(
                 except ValueError:
                     arcname = str(p).lstrip("/")
                 tar.add(p, arcname=arcname)
+        os.chmod(archive_path, 0o600)
 
     # Repair ~/.codex/AGENTS.md if it symlinks into ~/.claude/ (resolve relative to link's parent!)
     codex_agents = home / ".codex" / "AGENTS.md"

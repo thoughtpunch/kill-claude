@@ -92,3 +92,45 @@ def test_p2_scan_counts_reverse_symlink_alone(tmp_path: Path) -> None:
     rep = scan_repo(tmp_path, include_history=False)
     assert not rep.is_clean
     assert rep.total_findings == 1
+
+
+def test_pass2_mcp_conflict_and_nested_commands_keep_sources(tmp_path: Path) -> None:
+    # Conflicting .mcp.json must NOT be deleted
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents" / "mcp_config.json").write_text(
+        '{"mcpServers": {"docs": {"url": "https://old.example/mcp"}}}'
+    )
+    (tmp_path / ".mcp.json").write_text(
+        '{"mcpServers": {"docs": {"url": "https://new.example/mcp"}}}'
+    )
+    # Nested .claude/commands/opsx/ must NOT be silently deleted
+    (tmp_path / ".claude" / "commands" / "opsx").mkdir(parents=True)
+    (tmp_path / ".claude" / "commands" / "opsx" / "custom.md").write_text("# custom\n")
+
+    res = sweep_repo(tmp_path, migrate=True, dry_run=False)
+    assert (tmp_path / ".mcp.json").exists()
+    assert (tmp_path / ".claude" / "commands" / "opsx" / "custom.md").exists()
+    assert len(res.warnings) >= 2
+
+
+def test_pass2_machine_backup_has_private_permissions(tmp_path: Path) -> None:
+    import stat
+
+    from kill_claude.sweeper import sweep_machine
+
+    (tmp_path / ".claude.json").write_text("{}")
+    bdir = tmp_path / "priv-bak"
+    res = sweep_machine(dry_run=False, backup_dir=bdir, home_override=tmp_path)
+    assert res.backup_archive is not None
+    assert stat.S_IMODE(bdir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(Path(res.backup_archive).stat().st_mode) == 0o600
+
+
+def test_pass2_guard_preserves_active_dot_git_hooks(tmp_path: Path) -> None:
+    _git(tmp_path, "init")
+    hook = tmp_path / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+    res = install_guards(tmp_path, stack_ids=["python"], dry_run=False, activate_githooks=True)
+    assert not res.git_hooks_configured
+    assert any(".git/hooks" in c for c in res.skipped_conflicts)
