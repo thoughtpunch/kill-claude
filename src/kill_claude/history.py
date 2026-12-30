@@ -211,8 +211,8 @@ def rewrite_git_history(
 
     # Capture complete origin remote config before git-filter-repo strips it
     origin_entries = _read_origin_config(repo)
-    # Capture local branch tips before filter-repo removes remote tracking refs.
-    # A remote that differs from the original local tip must reject the hint.
+    # Capture local branch tips AND remote-tracking claude/* tips before filter-repo strips tracking refs.
+    # A remote that differs from the captured tip must reject the generated push/delete hint.
     refs = subprocess.run(
         ["git", "-C", str(repo), "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"],
         capture_output=True, text=True, errors="surrogateescape", check=False,
@@ -220,6 +220,18 @@ def rewrite_git_history(
     if refs.returncode:
         result.error = "Cannot capture branch tips for recovery"
         return result
+    remote_claude_refs: dict[str, str] = {}
+    if prune_claude_branches:
+        rem_refs = subprocess.run(
+            ["git", "-C", str(repo), "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin/claude/"],
+            capture_output=True, text=True, errors="surrogateescape", check=False,
+        )
+        if rem_refs.returncode == 0:
+            for line in rem_refs.stdout.splitlines():
+                if " " in line:
+                    r_oid, r_ref = line.split(" ", 1)
+                    short = r_ref.removeprefix("refs/remotes/origin/")
+                    remote_claude_refs[short] = r_oid
 
     # Mandatory mirror backup before touching a single git object
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -239,21 +251,6 @@ def rewrite_git_history(
         result.error = f"Backup mirror failed; aborting rewrite: {bak_proc.stderr.strip()}"
         return result
     result.backup_mirror = str(mirror_path)
-
-    # Optional: delete local claude/* branches after mirror backup so filter-repo doesn't keep them alive
-    if prune_claude_branches:
-        for line in refs.stdout.splitlines():
-            _oid, ref = line.split(" ", 1)
-            if ref.lower().startswith("refs/heads/claude/"):
-                short = ref.removeprefix("refs/heads/")
-                del_proc = subprocess.run(
-                    ["git", "-C", str(repo), "branch", "-D", short],
-                    capture_output=True, text=True, errors="surrogateescape", check=False,
-                )
-                if del_proc.returncode != 0:
-                    result.error = f"Failed to delete local branch {short}: {del_proc.stderr.strip()}"
-                    return result
-                result.pruned_branches.append(short)
 
     # Execute git-filter-repo (with temporary --mailmap file if rewrite_authors is enabled)
     mailmap_path: Path | None = None
@@ -290,18 +287,54 @@ def rewrite_git_history(
             return result
     if result.error:
         return result
+
+    # Prune local claude/* branches AFTER git-filter-repo so tracking refs cannot recreate them.
+    if prune_claude_branches:
+        post_claude = subprocess.run(
+            ["git", "-C", str(repo), "for-each-ref", "--format=%(refname:short)", "refs/heads/claude/"],
+            capture_output=True, text=True, errors="surrogateescape", check=False,
+        )
+        if post_claude.returncode != 0:
+            result.error = "Unable to list claude/* branches after history rewrite."
+            return result
+        for short in [b for b in post_claude.stdout.splitlines() if b.strip()]:
+            del_proc = subprocess.run(
+                ["git", "-C", str(repo), "branch", "-D", short],
+                capture_output=True, text=True, errors="surrogateescape", check=False,
+            )
+            if del_proc.returncode != 0:
+                result.error = f"Failed to delete local branch {short}: {del_proc.stderr.strip()}"
+                return result
+            result.pruned_branches.append(short)
+        verify_claude = subprocess.run(
+            ["git", "-C", str(repo), "for-each-ref", "--format=%(refname:short)", "refs/heads/claude/"],
+            capture_output=True, text=True, errors="surrogateescape", check=False,
+        )
+        if verify_claude.returncode != 0 or verify_claude.stdout.strip():
+            result.error = "Local claude/* branches still remain after pruning."
+            return result
+
     if origin_entries:
         qrepo = shlex.quote(str(repo))
         hints = []
+        seen_delete: set[str] = set()
         for line in refs.stdout.splitlines():
             oid, ref = line.split(" ", 1)
             if ref.lower().startswith("refs/heads/claude/"):
                 if prune_claude_branches:
                     short = ref.removeprefix("refs/heads/")
-                    hints.append(f"git -C {qrepo} push origin --delete {shlex.quote(short)}")
+                    expected_oid = remote_claude_refs.get(short, oid)
+                    lease = shlex.quote(f"--force-with-lease=refs/heads/{short}:{expected_oid}")
+                    hints.append(f"git -C {qrepo} push {lease} origin {shlex.quote(f':refs/heads/{short}')}")
+                    seen_delete.add(short)
                 continue
             lease = shlex.quote(f"--force-with-lease={ref}:{oid}")
             hints.append(f"git -C {qrepo} push {lease} origin {shlex.quote(ref)}")
+        if prune_claude_branches:
+            for short, r_oid in sorted(remote_claude_refs.items()):
+                if short not in seen_delete:
+                    lease = shlex.quote(f"--force-with-lease=refs/heads/{short}:{r_oid}")
+                    hints.append(f"git -C {qrepo} push {lease} origin {shlex.quote(f':refs/heads/{short}')}")
         result.force_push_hint = "\n".join(hints) or None
 
     result.hits_after = len(scan_git_history(repo, errors=errors))

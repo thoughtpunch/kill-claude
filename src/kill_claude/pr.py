@@ -500,7 +500,7 @@ def open_statement_pr(
 
     chk = _run(["git", "checkout", "-b", branch], cwd=repo)
     if chk.returncode != 0:
-        res.error = f"Cannot create branch {branch}: {chk.stderr.strip()}"
+        res.error = f"Cannot create branch {branch}: {_redact_stderr(chk.stderr)}"
         return res
 
     if with_sweep:
@@ -544,7 +544,7 @@ def open_statement_pr(
         return res
     add = _run(["git", "--literal-pathspecs", "add", "--", *staged], cwd=repo)
     if add.returncode != 0:
-        res.error = f"git add failed: {add.stderr.strip()}"
+        res.error = f"git add failed: {_redact_stderr(add.stderr)}"
         return res
 
     index = _run(["git", "diff", "--cached", "--no-renames", "--name-only", "-z"], cwd=repo)
@@ -554,7 +554,7 @@ def open_statement_pr(
     commit_msg = f"{title}\n\n{rendered['pr_body']}"
     cmt = _run(["git", "commit", "-m", commit_msg], cwd=repo)
     if cmt.returncode != 0:
-        res.error = f"git commit failed: {cmt.stderr.strip()}"
+        res.error = f"git commit failed: {_redact_stderr(cmt.stderr)}"
         return res
 
     push = _run(["git", "push", "-u", "origin", branch], cwd=repo, timeout=120)
@@ -574,13 +574,13 @@ def open_statement_pr(
         timeout=60,
     )
     if pr.returncode != 0:
-        res.error = f"gh pr create failed: {pr.stderr.strip()}"
+        res.error = f"gh pr create failed: {_redact_stderr(pr.stderr)}"
         return res
     res.pr_url = pr.stdout.strip()
 
     if post_comment and res.pr_url:
         c = _run(["gh", "pr", "comment", res.pr_url, "--body", rendered["pr_comment"]], cwd=repo)
         if c.returncode != 0:
-            res.warnings.append(f"PR created, but posting comment failed: {c.stderr.strip()}")
+            res.warnings.append(f"PR created, but posting comment failed: {_redact_stderr(c.stderr)}")
 
     return res

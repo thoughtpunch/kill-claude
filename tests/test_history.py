@@ -159,14 +159,19 @@ def test_lease_rejects_diverged_bare_origin_without_clobbering(tmp_path: Path) -
 
 @pytest.mark.skipif(not has_git_filter_repo(), reason="git-filter-repo not installed")
 def test_history_rewrite_authors_prune_branches_and_mcp_workflows(tmp_path: Path) -> None:
+    import shlex
+
     from kill_claude.scanner import scan_git_history
+
+    origin = tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", str(origin))
 
     repo = tmp_path / "full-hist"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "Real Maintainer")
     _git(repo, "config", "user.email", "maintainer@example.com")
-    _git(repo, "remote", "add", "origin", "https://example.invalid/repo.git")
+    _git(repo, "remote", "add", "origin", str(origin))
 
     (repo / "app.py").write_text("print('ok')\n")
     (repo / ".mcp.json").write_text('{"mcpServers":{}}\n')
@@ -186,6 +191,21 @@ def test_history_rewrite_authors_prune_branches_and_mcp_workflows(tmp_path: Path
         capture_output=True,
     )
     _git(repo, "branch", "claude/auto-fix")
+    _git(repo, "branch", "claude/stale-remote")
+    _git(repo, "push", "-u", "origin", "main", "claude/auto-fix", "claude/stale-remote")
+    auto_fix_oid = _git(repo, "rev-parse", "refs/remotes/origin/claude/auto-fix")
+    stale_oid = _git(repo, "rev-parse", "refs/remotes/origin/claude/stale-remote")
+
+    # Peer pushes a newer commit to origin/claude/stale-remote so leased delete MUST reject it
+    peer = tmp_path / "peer"
+    _git(tmp_path, "clone", str(origin), str(peer))
+    _git(peer, "checkout", "claude/stale-remote")
+    (peer / "new.txt").write_text("collaborator work\n")
+    _git(peer, "add", "new.txt")
+    _git(peer, "-c", "user.name=Peer", "-c", "user.email=peer@example.com", "commit", "-m", "peer work")
+    _git(peer, "push", "origin", "claude/stale-remote")
+    remote_stale_tip = _git(origin, "rev-parse", "claude/stale-remote")
+    assert remote_stale_tip != stale_oid
 
     res = rewrite_git_history(
         repo,
@@ -197,10 +217,24 @@ def test_history_rewrite_authors_prune_branches_and_mcp_workflows(tmp_path: Path
     )
     assert res.error is None
     assert res.hits_after == 0
-    assert res.pruned_branches == ["claude/auto-fix"]
+    assert set(res.pruned_branches) == {"claude/auto-fix", "claude/stale-remote"}
     assert "claude/auto-fix" not in _git(repo, "branch", "--list")
-    assert "push origin --delete claude/auto-fix" in (res.force_push_hint or "")
+    assert "claude/stale-remote" not in _git(repo, "branch", "--list")
+    assert f"--force-with-lease=refs/heads/claude/auto-fix:{auto_fix_oid}" in (res.force_push_hint or "")
+    assert f"--force-with-lease=refs/heads/claude/stale-remote:{stale_oid}" in (res.force_push_hint or "")
     assert not (repo / ".mcp.json").exists()
     assert not (repo / ".github" / "workflows" / "claude.yml").exists()
     assert _git(repo, "log", "-1", "--format=%an <%ae>") == "Real Maintainer <maintainer@example.com>"
     assert scan_git_history(repo) == []
+
+    # Execute generated push hints: unchanged claude/auto-fix deletes cleanly; diverged claude/stale-remote rejects!
+    for line in (res.force_push_hint or "").splitlines():
+        proc = subprocess.run(shlex.split(line), capture_output=True, text=True)
+        if "claude/stale-remote" in line:
+            assert proc.returncode != 0
+        else:
+            assert proc.returncode == 0, proc.stderr
+    origin_branches = _git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
+    assert "claude/auto-fix" not in origin_branches
+    assert "claude/stale-remote" in origin_branches
+    assert _git(origin, "rev-parse", "claude/stale-remote") == remote_stale_tip
