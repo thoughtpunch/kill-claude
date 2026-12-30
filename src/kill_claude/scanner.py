@@ -42,6 +42,7 @@ class ScanReport:
     mcp_files: list[str] = field(default_factory=list)
     reverse_symlinks: list[str] = field(default_factory=list)
     content_matches: list[ContentMatch] = field(default_factory=list)
+    informational_matches: list[ContentMatch] = field(default_factory=list)
     history_hits: list[HistoryHit] = field(default_factory=list)
     machine_traces: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -86,6 +87,20 @@ TEXT_FILENAMES: frozenset[str] = frozenset({
     "package.json", "pyproject.toml", "cargo.toml", "go.mod", "pom.xml",
     ".gitignore", "go.sum", "readme", "composer.json", "pubspec.yaml", "mix.exs", "package.swift",
 })
+
+
+DOC_PROSE_EXTENSIONS: frozenset[str] = frozenset({".md", ".rst", ".txt"})
+AGENT_DOC_FILENAMES: frozenset[str] = frozenset({"agents.md", "agents.override.md", "gemini.md", "skill.md"})
+
+
+def _is_informational_doc(path: Path) -> bool:
+    """Return True for prose documentation files where bare Claude/Anthropic mentions are informational."""
+    name_l = path.name.lower()
+    if name_l in AGENT_DOC_FILENAMES:
+        return False
+    if name_l.startswith(("readme", "changelog", "license", "notice", "contributing")):
+        return True
+    return path.suffix.lower() in DOC_PROSE_EXTENSIONS
 
 
 def _is_scannable_text(path: Path) -> bool:
@@ -177,9 +192,11 @@ def scan_repo(
                 for rule_name, regex in BANNED_CONTENT_PATTERNS:
                     if regex.search(line):
                         snippet = "<REDACTED source content>"
-                        report.content_matches.append(
-                            ContentMatch(path=rel, line_no=idx, rule=rule_name, snippet=snippet)
-                        )
+                        match = ContentMatch(path=rel, line_no=idx, rule=rule_name, snippet=snippet)
+                        if rule_name == "claude_reference" and _is_informational_doc(fpath):
+                            report.informational_matches.append(match)
+                        else:
+                            report.content_matches.append(match)
 
 
     return report
