@@ -81,3 +81,35 @@ def test_git_hooks_actually_block_claude_commits(tmp_path: Path) -> None:
     )
     assert blocked_msg.returncode != 0
     assert "BLOCKED by kill-claude" in blocked_msg.stderr
+
+
+def test_staged_content_not_worktree_and_exact_attribution(tmp_path: Path) -> None:
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.name", "Test Dev")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    install_guards(tmp_path, stack_ids=["python"], activate_githooks=True)
+    app = tmp_path / "app.py"
+    app.write_text("import anthropic\n")
+    _git(tmp_path, "add", "app.py")
+    app.write_text("print('clean working tree but bad staged file')\n")
+    bad = _git(tmp_path, "commit", "-m", "change", check=False)
+    assert bad.returncode != 0
+    _git(tmp_path, "add", "app.py")
+    app.write_text("import anthropic\n")
+    (tmp_path / "CLAUDE.md.example").write_text("example")
+    _git(tmp_path, "add", "CLAUDE.md.example")
+    ok = _git(tmp_path, "commit", "-m", "change\n\nCo-Authored-By: Claudette <human@example.com>", check=False)
+    assert ok.returncode == 0, ok.stderr
+
+
+def test_nested_stack_detection_and_fragment_status(tmp_path: Path) -> None:
+    sub = tmp_path / "apps" / "api"
+    sub.mkdir(parents=True)
+    (sub / "pyproject.toml").write_text('[project]\ndependencies=["fastapi"]\n')
+    (sub / "node_modules").mkdir()
+    (sub / "node_modules" / "go.mod").write_text("not a real project")
+    assert {"python", "fastapi"} <= set(detect_stacks(tmp_path))
+    assert "go" not in detect_stacks(tmp_path)
+    result = install_guards(tmp_path, stack_ids=["python", "ruby-rails"], activate_githooks=False)
+    assert result.integration_required == ["python"]
+    assert result.ci_scripts_generated == ["ruby-rails"]

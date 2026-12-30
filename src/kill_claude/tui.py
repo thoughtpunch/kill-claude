@@ -148,6 +148,8 @@ class KillClaudeApp(App[None]):
             self._log(f"  [magenta]{m.rule}[/magenta] {m.path}:{m.line_no} -> {m.snippet}")
         for h in rep.history_hits[:25]:
             self._log(f"  [blue]HISTORY[/blue] {h.commit} [{h.kind}] {h.detail}")
+        for error in rep.errors:
+            self._log(f"[yellow]Scan incomplete: {error}[/yellow]")
         if rep.is_clean:
             self._log("[bold green]Clean! Zero Claude/Anthropic traces found in repo.[/bold green]")
 
@@ -166,6 +168,8 @@ class KillClaudeApp(App[None]):
             res = sweep_repo(self.target_dir, migrate=migrate, dry_run=dry_run)
             mode = "DRY-RUN" if dry_run else "APPLIED"
             self._log(f"[bold cyan]Sweep ({mode}): migrated={len(res.migrated)}, removed={len(res.removed)}[/bold cyan]")
+            if res.backup_archive:
+                self._log(f"Backup: {res.backup_archive}")
             for m in res.migrated:
                 self._log(f"  [green]MIGRATE[/green] {m}")
             for r in res.removed:
@@ -216,6 +220,12 @@ class KillClaudeApp(App[None]):
             self._log(f"[bold green]Installed {len(res.files_written)} guard files for stacks: {res.stacks_selected}[/bold green]")
             for f in res.files_written:
                 self._log(f"  [green]WROTE[/green] {f}")
+            for conflict in res.skipped_conflicts:
+                self._log(f"  [yellow]CONFLICT[/yellow] {conflict}")
+            if res.integration_required:
+                self._log(f"Manual native linter integration required: {', '.join(res.integration_required)}")
+            if res.ci_scripts_generated:
+                self._log(f"CI scripts generated (not verified active): {', '.join(res.ci_scripts_generated)}")
 
 
 def run_tui(target_dir: Path) -> None:

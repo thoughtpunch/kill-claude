@@ -197,7 +197,13 @@ def guard(
     for c in res.skipped_conflicts:
         console.print(f"  [yellow]SKIP [/yellow] {c}")
     if res.git_hooks_configured:
-        console.print("  [cyan]GIT[/cyan] core.hooksPath set to .githooks")
+        console.print("  [cyan]GIT[/cyan] core.hooksPath would be set to .githooks" if dry_run else "  [cyan]GIT[/cyan] core.hooksPath set to .githooks")
+    if res.integration_required:
+        console.print(f"Manual native linter integration required: {', '.join(res.integration_required)}")
+    if res.ci_scripts_generated:
+        console.print(f"CI scripts generated (not verified active): {', '.join(res.ci_scripts_generated)}")
+    if res.skipped_conflicts:
+        sys.exit(2)
 
 
 @main.command()

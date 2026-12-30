@@ -87,3 +87,26 @@ uv run ruff check src tests
 ## License
 
 MIT
+
+## Safety and enforcement status
+
+- An applied repository sweep creates a private (0600) tar archive of affected
+  source and existing destination entries in a unique sibling directory before
+  changing files. Keep this archive private: it may contain confidential data.
+  Restore relevant paths manually after inspecting the archive; automatic
+  rollback is not yet implemented.
+- Unsupported local instructions, ignore files, symlinked sources, or conflicting
+  configurations are kept for manual review by default. Review any warnings
+  before opting to delete them.
+- Scan results do not include source-line snippets. Exit code 0 is a clean
+  completed scan, 1 indicates findings, and 2 indicates an incomplete scan.
+  Sweep and guard return 2 if warnings or conflicts remain.
+- Native linter fragments are **generated**, not automatically integrated or
+  validated as active. Follow the instructions in each fragment and configure
+  your CI to invoke the corresponding linter. GitLab CI requires importing its
+  generated workflow from the root pipeline. A generated CI workflow is not
+  a required check unless the repository owner configures branch protection.
+- Local hooks inspect the staged Git index, not unstaged edits. They are
+  advisory safeguards, not proof that an AI provider cannot be accessed.
+  Stack detection searches monorepos, but native configuration fragments and
+  shell scripts may still need project-specific paths and integration.
