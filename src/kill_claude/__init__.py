@@ -30,7 +30,7 @@ from kill_claude.scanner import (
 )
 from kill_claude.sweeper import SweepResult, sweep_machine, sweep_repo
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 __all__ = [
     "__version__",

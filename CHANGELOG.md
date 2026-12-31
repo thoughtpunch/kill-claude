@@ -4,6 +4,14 @@ All notable changes to `kill-claude` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-31
+
+### Fixed
+- **Advisory sweep warnings no longer block PR creation (`pr.py`):** Separated hard migration errors (`sw.failed`, invalid configs, symlink escapes) from advisory review warnings (`.claudeignore`, `CLAUDE.local.md`, remaining source code references) so real-world repos open migration PRs cleanly while surfacing warnings.
+- **Preserve migrated `AGENTS.md`/`.agents/` during combined Sweep + History Rewrite (`tui.py`):** Ordered execution as `sweep_repo` -> local migration commit -> `rewrite_git_history` -> `install_guards` so `git-filter-repo` purges legacy Claude history without wiping migrated configs.
+- **Dry Run blocker transparency (`tui.py`):** Dry Run now displays all warnings alongside errors and keeps `Apply This Plan...` disabled whenever any blocker is detected.
+- **Accurate Machine Sweep backup path & `80×24` Step 1 clickability (`tui.py`):** Corrected backup path copy to `~/backups/kill-claude/` and tightened Step 1 padding so all 4 sweep mode radios fit above the fold and register clicks cleanly on compact `80×24` terminals.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added

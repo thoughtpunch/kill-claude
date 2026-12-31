@@ -263,6 +263,19 @@ def _run(
     )
 
 
+def _is_advisory_sweep_warning(warning: str) -> bool:
+    """Return True for post-sweep manual review advisories that should NOT block opening a migration PR."""
+    advisory_prefixes = (
+        "Review remaining content:",
+        "Remaining configuration:",
+        "No safe portable equivalent for ",
+        "Skipped oversized file:",
+    )
+    return warning.startswith(advisory_prefixes)
+
+
+def _blocking_sweep_warnings(warnings: list[str]) -> list[str]:
+    return [w for w in warnings if not _is_advisory_sweep_warning(w)]
 def _find_gitignored_paths(repo: Path, rel_paths: list[str]) -> tuple[list[str], str | None]:
     """Return paths matched by .gitignore via NUL-delimited stdin (no pathspec magic)."""
     if not rel_paths:
@@ -607,8 +620,9 @@ def open_statement_pr(
             sw = sweep_repo(repo, migrate=True, dry_run=True)
             res.files_updated.extend(sw.migrated + [f"delete:{r}" for r in sw.removed])
             res.warnings.extend(sw.warnings)
-            if sw.failed or sw.warnings:
-                res.error = "Preview detected sweep warnings that would block publication; review warnings first."
+            blockers = _blocking_sweep_warnings(sw.warnings)
+            if sw.failed or blockers:
+                res.error = "Preview detected sweep errors that would block publication; review warnings first."
                 return res
         if with_guards:
             gr = install_guards(repo, stack_ids=stack_ids, dry_run=True, activate_githooks=False)
@@ -638,7 +652,8 @@ def open_statement_pr(
         sw = sweep_repo(repo, migrate=True, dry_run=False)
         res.files_updated.extend(sw.migrated + [f"delete:{r}" for r in sw.removed])
         res.warnings.extend(sw.warnings)
-        if sw.failed or sw.warnings:
+        blockers = _blocking_sweep_warnings(sw.warnings)
+        if sw.failed or blockers:
             res.error = f"Review incomplete sweep before publishing. Backup: {sw.backup_archive}"
             return res
 

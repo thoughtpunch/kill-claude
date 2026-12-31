@@ -615,7 +615,7 @@ class KillClaudeApp(App[None]):
 
     #wizard {
         height: 1fr;
-        padding: 1 2 0 2;
+        padding: 0 2 0 2;
     }
     .step-root {
         height: 1fr;
@@ -628,8 +628,8 @@ class KillClaudeApp(App[None]):
         height: auto;
         background: $surface;
         border: round $primary;
-        padding: 1 2;
-        margin-bottom: 1;
+        padding: 0 2;
+        margin-bottom: 0;
     }
     .welcome-title {
         text-style: bold;
@@ -641,7 +641,7 @@ class KillClaudeApp(App[None]):
     }
     .readme-row {
         height: auto;
-        margin-top: 1;
+        margin-top: 0;
         align-vertical: middle;
     }
     #readme-link {
@@ -651,7 +651,7 @@ class KillClaudeApp(App[None]):
     #btn-open-readme {
         height: 1;
         border: none;
-        min-width: 14;
+        min-width: 13;
         background: $panel-lighten-1;
         padding: 0 1;
     }
@@ -661,14 +661,20 @@ class KillClaudeApp(App[None]):
         background: $surface;
         border: solid $panel-lighten-1;
         padding: 0 2;
-        margin-bottom: 1;
+        margin-top: 0;
+        margin-bottom: 0;
         align-vertical: middle;
     }
     #location-info {
         width: 1fr;
-        padding: 1 0;
+        padding: 0;
     }
     #btn-change-target {
+        height: 1;
+        border: none;
+        min-width: 11;
+        background: $panel-lighten-1;
+        padding: 0 1;
         margin-left: 1;
     }
 
@@ -685,7 +691,7 @@ class KillClaudeApp(App[None]):
         background: $surface;
         border: solid $panel-lighten-1;
         padding: 0 1;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
     RadioButton {
         border: none;
@@ -789,7 +795,7 @@ class KillClaudeApp(App[None]):
 
     .wizard-footer {
         height: auto;
-        padding: 1 0;
+        padding: 0;
         align-vertical: middle;
     }
     .spacer {
@@ -841,8 +847,7 @@ class KillClaudeApp(App[None]):
                             classes="welcome-title",
                         )
                         yield Static(
-                            "Migrate CLAUDE.md, .claude/, and .mcp.json to vendor-neutral AGENTS.md, "
-                            "delete Claude traces with backups, install CI/hook bans, and open PRs.",
+                            "Migrate configs to AGENTS.md, delete Claude traces with backups, add CI/hook bans & open PRs.",
                             classes="welcome-sub",
                         )
                         with Horizontal(classes="readme-row"):
@@ -929,7 +934,7 @@ class KillClaudeApp(App[None]):
                     with Vertical(id="plan-machine", classes="plan-card hidden"):
                         yield Static(
                             f"Home directory: [bold]{escape(str(Path.home()))}[/bold]\n"
-                            "Backups saved to ~/.kill-claude-backups/ before removing traces.",
+                            "Backups saved to ~/backups/kill-claude/ before removing traces.",
                             id="machine-plan-info",
                         )
                         yield Checkbox(
@@ -1454,10 +1459,13 @@ class KillClaudeApp(App[None]):
             if not for_dry_run and not self._validate_apply_plan(plan):
                 return None
             lines: list[str] = []
-            if do_history:
-                lines.append("  • [bold red]Rewrite Git history first[/bold red] (mirror backup, no force-push)")
             if do_sweep:
                 lines.append("  • Migrate & sweep Claude configs (backup created first)")
+            if do_history:
+                if do_sweep:
+                    lines.append("  • Commit migrated AGENTS.md/.agents/ locally, then [bold red]rewrite Git history[/bold red] (mirror backup, no force-push)")
+                else:
+                    lines.append("  • [bold red]Rewrite Git history[/bold red] (mirror backup, no force-push)")
             if do_guards:
                 stk = ", ".join(self._selected_stacks) or "universal CI + hooks"
                 lines.append(f"  • Install ban guards ({stk})")
@@ -1495,7 +1503,7 @@ class KillClaudeApp(App[None]):
             plan = {"mode": "machine", "include_apps": include_apps}
             lines = [
                 f"  • Archive & remove {len(removable)} trace(s) under {escape(str(Path.home()))}",
-                "  • Backup saved to ~/.kill-claude-backups/",
+                "  • Backup saved to ~/backups/kill-claude/",
             ]
             if include_apps:
                 lines.append("  • [bold red]Remove /Applications/Claude.app (not archived)[/bold red]")
@@ -1625,6 +1633,7 @@ class KillClaudeApp(App[None]):
         confirm_spec: dict[str, Any],
         cancel_ev: threading.Event,
     ) -> None:
+        has_blockers = False
         try:
             mode = plan["mode"]
             if mode == "repo_pr":
@@ -1643,7 +1652,10 @@ class KillClaudeApp(App[None]):
                         if cancel_ev.is_set():
                             raise ScanCancelledError("Cancelled")
                         if res.error:
+                            has_blockers = True
                             self.call_from_thread(self._append_run_line, op_id, f"  [bold red]BLOCKER (Phase {idx}):[/bold red] {escape(res.error)}")
+                            for w in res.warnings[:15]:
+                                self.call_from_thread(self._append_run_line, op_id, f"    [yellow]! {escape(w)}[/yellow]")
                         else:
                             self.call_from_thread(
                                 self._append_run_line,
@@ -1654,7 +1666,7 @@ class KillClaudeApp(App[None]):
                             self.call_from_thread(self._append_run_line, op_id, f"  Title: {escape(res.pr_title)}")
                             for item in res.files_updated:
                                 self.call_from_thread(self._append_run_line, op_id, f"    • {escape(item)}")
-                            for w in res.warnings:
+                            for w in res.warnings[:15]:
                                 self.call_from_thread(self._append_run_line, op_id, f"    [yellow]! {escape(w)}[/yellow]")
                 else:
                     res = open_statement_pr(
@@ -1667,13 +1679,17 @@ class KillClaudeApp(App[None]):
                         dry_run=True,
                     )
                     if plan.get("dirty_count", 0) != 0:
+                        has_blockers = True
                         self.call_from_thread(
                             self._append_run_line,
                             op_id,
-                            "  [bold yellow]! Note:[/bold yellow] Working tree is dirty or unverified — commit/stash before applying a PR.",
+                            "  [bold yellow]! Blocker:[/bold yellow] Working tree is dirty or unverified — commit/stash before applying a PR.",
                         )
                     if res.error:
+                        has_blockers = True
                         self.call_from_thread(self._append_run_line, op_id, f"  [bold red]BLOCKER:[/bold red] {escape(res.error)}")
+                        for w in res.warnings[:15]:
+                            self.call_from_thread(self._append_run_line, op_id, f"    [yellow]! {escape(w)}[/yellow]")
                     else:
                         self.call_from_thread(
                             self._append_run_line,
@@ -1685,7 +1701,7 @@ class KillClaudeApp(App[None]):
                         self.call_from_thread(self._append_run_line, op_id, f"  Queued changes ({len(res.files_updated)}):")
                         for item in res.files_updated:
                             self.call_from_thread(self._append_run_line, op_id, f"    • {escape(item)}")
-                        for w in res.warnings:
+                        for w in res.warnings[:15]:
                             self.call_from_thread(self._append_run_line, op_id, f"    [yellow]! {escape(w)}[/yellow]")
 
             elif mode == "repo_local":
@@ -1785,7 +1801,7 @@ class KillClaudeApp(App[None]):
                     for r in msw.removed:
                         self.call_from_thread(self._append_run_line, op_id, f"  [red]REMOVE[/red] {escape(r)}")
 
-            self.call_from_thread(self._on_dry_run_done, op_id, plan, confirm_spec)
+            self.call_from_thread(self._on_dry_run_done, op_id, plan, confirm_spec, has_blockers)
         except ScanCancelledError:
             self.call_from_thread(self._finish_op, op_id)
         except Exception as exc:
@@ -1793,8 +1809,24 @@ class KillClaudeApp(App[None]):
         finally:
             self._release_cancel_event(cancel_ev)
 
-    def _on_dry_run_done(self, op_id: int, plan: dict[str, Any], confirm_spec: dict[str, Any]) -> None:
+    def _on_dry_run_done(
+        self,
+        op_id: int,
+        plan: dict[str, Any],
+        confirm_spec: dict[str, Any],
+        has_blockers: bool,
+    ) -> None:
         if not self._finish_op(op_id):
+            return
+        if has_blockers:
+            self._last_dry_run_plan = None
+            self._last_dry_run_confirm = None
+            self.query_one("#btn-apply-dry-run", Button).disabled = True
+            self.query_one("#run-log", RichLog).write(
+                "\n[bold red]Dry run detected blocker(s) — zero files modified.[/bold red] "
+                "Resolve the blocker(s) above or click [bold]<- Adjust Plan[/bold]."
+            )
+            self._set_top_status("! Dry run found blocker(s)")
             return
         self._last_dry_run_plan = plan
         self._last_dry_run_confirm = confirm_spec
@@ -1928,25 +1960,16 @@ class KillClaudeApp(App[None]):
 
             elif mode == "repo_local":
                 target = plan["target"]
-                # Run history rewrite FIRST while working tree is verified clean!
+                history_ready = True
                 if plan["do_history"]:
                     live = _inspect_repo_context(target)
                     if live.dirty_count != 0:
+                        history_ready = False
                         self.call_from_thread(
                             self._append_run_line,
                             op_id,
                             "  [bold red]✗ History skipped:[/bold red] working tree is dirty or unverified.",
                         )
-                    else:
-                        hres = rewrite_git_history(target, dry_run=False)
-                        if hres.error:
-                            self.call_from_thread(self._append_run_line, op_id, f"  [bold red]✗ History:[/bold red] {escape(hres.error)}")
-                        else:
-                            self.call_from_thread(
-                                self._append_run_line,
-                                op_id,
-                                f"  [bold green]✓ History rewritten:[/bold green] {hres.hits_before} -> {hres.hits_after} (mirror: {escape(str(hres.backup_mirror))})",
-                            )
                 if plan["do_sweep"]:
                     sw = sweep_repo(target, migrate=True, dry_run=False)
                     self.call_from_thread(
@@ -1958,6 +1981,33 @@ class KillClaudeApp(App[None]):
                         self.call_from_thread(self._append_run_line, op_id, f"    Backup: {escape(str(sw.backup_archive))}")
                     for w in sw.warnings[:10]:
                         self.call_from_thread(self._append_run_line, op_id, f"    [yellow]! {escape(w)}[/yellow]")
+                if plan["do_history"] and history_ready:
+                    # Commit migrated AGENTS.md/.agents/ locally before git-filter-repo so migrated files survive history purge.
+                    if plan["do_sweep"]:
+                        st_chk = _run_cancellable(["git", "-C", str(target), "status", "--porcelain"], text=True)
+                        if st_chk.returncode == 0 and st_chk.stdout.strip():
+                            _run_cancellable(["git", "-C", str(target), "add", "-A"], text=True)
+                            cmt = _run_cancellable(
+                                ["git", "-C", str(target), "commit", "--no-verify", "-m", "chore(declaude): migrate Claude configs to AGENTS.md"],
+                                text=True,
+                            )
+                            if cmt.returncode != 0:
+                                history_ready = False
+                                self.call_from_thread(
+                                    self._append_run_line,
+                                    op_id,
+                                    f"  [bold red]✗ Pre-rewrite commit failed:[/bold red] {escape(cmt.stderr.strip())}",
+                                )
+                    if history_ready:
+                        hres = rewrite_git_history(target, dry_run=False)
+                        if hres.error:
+                            self.call_from_thread(self._append_run_line, op_id, f"  [bold red]✗ History:[/bold red] {escape(hres.error)}")
+                        else:
+                            self.call_from_thread(
+                                self._append_run_line,
+                                op_id,
+                                f"  [bold green]✓ History rewritten:[/bold green] {hres.hits_before} -> {hres.hits_after} (mirror: {escape(str(hres.backup_mirror))})",
+                            )
                 if plan["do_guards"]:
                     gr = install_guards(target, stack_ids=plan["stacks"], dry_run=False, activate_githooks=True)
                     self.call_from_thread(
@@ -2018,13 +2068,25 @@ class KillClaudeApp(App[None]):
                             for w in res.warnings:
                                 self.call_from_thread(self._append_run_line, op_id, f"    [yellow]! {escape(w)}[/yellow]")
                     else:
-                        if plan["do_history"]:
-                            hres = rewrite_git_history(rpath, dry_run=False)
-                            if hres.error:
-                                self.call_from_thread(self._append_run_line, op_id, f"  [red]✗ History:[/red] {escape(hres.error)}")
-                            else:
-                                self.call_from_thread(self._append_run_line, op_id, f"  [green]✓ History:[/green] {hres.hits_before} -> {hres.hits_after}")
                         sw = sweep_repo(rpath, migrate=True, dry_run=False)
+                        if plan["do_history"]:
+                            st_chk = _run_cancellable(["git", "-C", str(rpath), "status", "--porcelain"], text=True)
+                            hist_ok = True
+                            if st_chk.returncode == 0 and st_chk.stdout.strip():
+                                _run_cancellable(["git", "-C", str(rpath), "add", "-A"], text=True)
+                                cmt = _run_cancellable(
+                                    ["git", "-C", str(rpath), "commit", "--no-verify", "-m", "chore(declaude): migrate Claude configs to AGENTS.md"],
+                                    text=True,
+                                )
+                                hist_ok = cmt.returncode == 0
+                            if hist_ok:
+                                hres = rewrite_git_history(rpath, dry_run=False)
+                                if hres.error:
+                                    self.call_from_thread(self._append_run_line, op_id, f"  [red]✗ History:[/red] {escape(hres.error)}")
+                                else:
+                                    self.call_from_thread(self._append_run_line, op_id, f"  [green]✓ History:[/green] {hres.hits_before} -> {hres.hits_after}")
+                            else:
+                                self.call_from_thread(self._append_run_line, op_id, "  [red]✗ History skipped (pre-rewrite commit failed)[/red]")
                         gr = install_guards(rpath, stack_ids=hit.stacks, dry_run=False, activate_githooks=True)
                         self.call_from_thread(
                             self._append_run_line,

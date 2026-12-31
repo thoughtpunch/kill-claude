@@ -405,6 +405,21 @@ def test_phased_preflight_blocks_phase1_when_phase2_branch_exists(tmp_path: Path
     assert "chore/declaude-phase-1-sweep" not in branches
 
 
+def test_advisory_sweep_warnings_do_not_block_pr_creation(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "user.name", "Test")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    # CLAUDE.md heading mentions Claude + .claudeignore exists — both produce advisory warnings
+    (tmp_path / "CLAUDE.md").write_text("# Claude Project Rules\n\nAlways test.\n")
+    (tmp_path / ".claudeignore").write_text("secrets/\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-m", "init")
+
+    preview = open_statement_pr(tmp_path, dry_run=True, date_str="2026-12-31")
+    assert preview.error is None
+    assert any("No safe portable equivalent" in w for w in preview.warnings)
+
+
 def test_gitlab_push_option_and_two_phase_prs(tmp_path: Path, monkeypatch) -> None:
     from kill_claude.pr import open_phased_prs
 
