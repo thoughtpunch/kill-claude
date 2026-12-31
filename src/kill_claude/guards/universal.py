@@ -16,7 +16,7 @@ _ATTRIBUTION = (
     r"(🤖[[:space:]]*)?generated with \[?claude( code)?\]?([[:space:](]|$)|claude-session-id:)"
 )
 _KEY_PATTERN = "sk-ant-(api|admin|oat)[A-Za-z0-9_-]{10,}"
-_CONTENT = "(ANTHROPIC_API_KEY|CLAUDE_CODE_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|claude-((sonnet|opus|haiku)-[0-9]|[0-9])|@anthropic-ai/|@ai-sdk/anthropic|@langchain/anthropic|(^|[[:space:]])(import|from)[[:space:]]+(anthropic|claude_agent_sdk|langchain_anthropic)([^[:alnum:]_]|$)|claude_agent_sdk|github\\.com/anthropics/anthropic-sdk-go|anthropic\\.claude-|claude-plugins-official|api\\.anthropic\\.com)"
+_CONTENT = "((^|[^[:alnum:]_])(ANTHROPIC|CLAUDE)_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|(^|[^[:alnum:]_])claude-((sonnet|opus|haiku)(-[0-9]|[^[:alnum:]_]|$)|[0-9])|(^|[^[:alnum:]_])(anthropic|bedrock/anthropic|vertex_ai|openrouter/anthropic|litellm_proxy/anthropic)[/:](anthropic\\.)?claude(-|[^[:alnum:]_]|$)|(^|[^[:alnum:]_])(bedrock|vertex_ai|openrouter)/anthropic($|[^[:alnum:]_])|@anthropic-ai/|@ai-sdk/anthropic|@langchain/anthropic|(^|[[:space:]])(import|from)[[:space:]]+(anthropic|claude_agent_sdk|langchain_anthropic)([^[:alnum:]_]|$)|claude_agent_sdk|github\\.com/anthropics/anthropic-sdk-go|anthropic\\.claude-|claude-plugins-official|api\\.anthropic\\.com)"
 
 _INDEX_CHECK = r"""set -eu
 check() {

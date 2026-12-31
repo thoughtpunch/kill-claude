@@ -1,0 +1,218 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    name: Verify, Test & Build Dist
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install git-filter-repo
+        run: sudo apt-get update && sudo apt-get install -y git-filter-repo
+
+      - name: Sync dev dependencies
+        run: uv sync --extra dev
+
+      - name: Lint and run full test suite
+        run: |
+          uv run ruff check src tests
+          uv run pytest -v
+
+      - name: Build wheel and sdist
+        run: uv build
+
+      - name: Check package metadata with twine
+        run: uvx twine check dist/*
+
+      - name: Verify version parity (tag vs wheel metadata vs __version__)
+        id: meta
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib, re, zipfile, tomllib
+
+          raw_tag = os.environ.get("GITHUB_REF_NAME", "")
+          assert re.fullmatch(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", raw_tag), f"Invalid release tag: {raw_tag!r}"
+          tag_ver = raw_tag.lstrip("v")
+          pyproj_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          init_text = pathlib.Path("src/kill_claude/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+          assert m, "__version__ not found"
+          init_ver = m.group(1)
+
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              meta_name = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
+              meta_text = zf.read(meta_name).decode("utf-8")
+          wm = re.search(r"^Version:\s*(.+)$", meta_text, re.M)
+          assert wm, "Version missing from wheel METADATA"
+          wheel_ver = wm.group(1).strip()
+
+          assert pyproj_ver == init_ver == wheel_ver == tag_ver, (
+              f"Version mismatch: {tag_ver=} {pyproj_ver=} {init_ver=} {wheel_ver=}"
+          )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={wheel_ver}\n")
+          print(f"Verified version parity: {wheel_ver}")
+          EOF
+
+      - name: Smoke-test wheel and sdist in isolated virtualenvs
+        run: |
+          uvx --from dist/*.whl kill-claude --version
+          uvx --from dist/*.tar.gz kill-claude --version
+
+      - name: Generate GitHub SLSA build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/kill-claude
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  verify-uvx:
+    name: Post-Publish PyPI & uvx Smoke Test
+    needs: [verify-and-build, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Poll PyPI JSON until wheel and sdist are live
+        env:
+          PKG_VERSION: ${{ needs.verify-and-build.outputs.version }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, time, urllib.request
+
+          ver = os.environ["PKG_VERSION"]
+          url = f"https://pypi.org/pypi/kill-claude/{ver}/json"
+          deadline = time.time() + 120
+          while time.time() < deadline:
+              try:
+                  with urllib.request.urlopen(url, timeout=10) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  types = {u["packagetype"] for u in data.get("urls", [])}
+                  if {"bdist_wheel", "sdist"} <= types:
+                      print(f"Live on PyPI: {ver} ({sorted(types)})")
+                      raise SystemExit(0)
+              except Exception as exc:
+                  print(f"Waiting for PyPI ({exc})...")
+              time.sleep(5)
+          raise SystemExit(f"Timed out waiting for kill-claude=={ver} on PyPI")
+          EOF
+
+      - name: Verify live uvx CLI and synthetic scan
+        env:
+          PKG_VERSION: ${{ needs.verify-and-build.outputs.version }}
+        run: |
+          uvx --refresh --from "kill-claude==${PKG_VERSION}" kill-claude --version
+          TMP=$(mktemp -d)
+          printf '# Legacy\n' > "$TMP/CLAUDE.md"
+          set +e
+          uvx --from "kill-claude==${PKG_VERSION}" kill-claude scan "$TMP" --no-history --json
+          RC=$?
+          set -e
+          test "$RC" -eq 1
+          rm -rf "$TMP"
+
+  update-homebrew-tap:
+    name: Open Homebrew Tap Bump PR
+    needs: [verify-and-build, verify-uvx]
+    if: vars.HOMEBREW_TAP_ENABLED == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Checkout thoughtpunch/homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: thoughtpunch/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_PR_TOKEN }}
+          path: tap
+
+      - name: Update formula URL, SHA-256, and Python resources
+        env:
+          PKG_VERSION: ${{ needs.verify-and-build.outputs.version }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_PR_TOKEN }}
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json, os, pathlib, re, urllib.request
+
+          ver = os.environ["PKG_VERSION"]
+          sdist = pathlib.Path(f"dist/kill_claude-{ver}.tar.gz")
+          local_sha = hashlib.sha256(sdist.read_bytes()).hexdigest()
+          with urllib.request.urlopen(f"https://pypi.org/pypi/kill-claude/{ver}/json", timeout=15) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          sdist_entry = next(u for u in data["urls"] if u["packagetype"] == "sdist")
+          pypi_url = sdist_entry["url"]
+          pypi_sha = sdist_entry["digests"]["sha256"]
+          assert local_sha == pypi_sha, f"SHA mismatch: {local_sha} != {pypi_sha}"
+
+          formula = pathlib.Path("tap/Formula/kill-claude.rb")
+          text = formula.read_text(encoding="utf-8")
+          text = re.sub(r'^  url "[^"]+"', f'  url "{pypi_url}"', text, count=1, flags=re.M)
+          text = re.sub(r'^  sha256 "[^"]+"', f'  sha256 "{pypi_sha}"', text, count=1, flags=re.M)
+          formula.write_text(text, encoding="utf-8")
+          EOF
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "bump/kill-claude-${PKG_VERSION}"
+          git add Formula/kill-claude.rb
+          git commit -m "kill-claude ${PKG_VERSION}"
+          git push -u origin "bump/kill-claude-${PKG_VERSION}" --force-with-lease
+          gh pr create -R thoughtpunch/homebrew-tap \
+            --head "bump/kill-claude-${PKG_VERSION}" \
+            --title "kill-claude ${PKG_VERSION}" \
+            --body "Automated bump to PyPI sdist \`kill-claude==${PKG_VERSION}\`." || true

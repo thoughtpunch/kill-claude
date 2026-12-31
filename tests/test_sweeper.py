@@ -186,3 +186,18 @@ def test_sweeper_refuses_reverse_symlink_chain_to_arbitrary_secret_file(tmp_path
     assert any("approved Claude instruction files" in w for w in res.warnings)
     assert (tmp_path / "AGENTS.md").is_symlink()
     assert (tmp_path / "CLAUDE.md").is_symlink()
+
+
+def test_sweep_machine_refuses_codex_symlink_chain_to_arbitrary_secret(tmp_path: Path) -> None:
+    (tmp_path / "secret.key").write_text("PRIVATE_KEY_MATERIAL\n")
+    (tmp_path / "other-project").mkdir()
+    (tmp_path / "other-project" / "CLAUDE.md").write_text("# Unrelated repo instructions\n")
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "CLAUDE.md").symlink_to(tmp_path / "other-project" / "CLAUDE.md")
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex" / "AGENTS.md").symlink_to(tmp_path / ".claude" / "CLAUDE.md")
+
+    res = sweep_machine(home_override=tmp_path, dry_run=False)
+    assert any("approved ~/.claude instruction files" in w for w in res.warnings)
+    assert not (tmp_path / ".agents" / "AGENTS.md").exists()
+    assert (tmp_path / ".claude").exists()

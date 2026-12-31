@@ -210,3 +210,43 @@ def test_custom_workflow_not_overwritten_and_custom_hook_key_blocked(tmp_path: P
     _git(tmp_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-verify", "-m", "rm key")
     hits = scan_git_history(tmp_path)
     assert any(h.kind == "historical_content" for h in hits)
+
+
+def test_hook_blocks_anthropic_base_url_and_litellm_claude_but_allows_litellm_openai(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-b", "main")
+    install_guards(tmp_path, dry_run=False, activate_githooks=False)
+    _git(tmp_path, "add", ".githooks/pre-commit")
+
+    # Customized managed workflow MUST NOT be overwritten without --overwrite
+    wf = tmp_path / ".github" / "workflows" / "block-anthropic.yml"
+    customized = wf.read_text() + "\n# user custom step\n"
+    wf.write_text(customized)
+    res_again = install_guards(tmp_path, dry_run=False, activate_githooks=False)
+    assert any("block-anthropic.yml" in c for c in res_again.skipped_conflicts)
+    assert wf.read_text() == customized
+
+    # Clean litellm OpenAI usage + near-miss tokens must pass
+    (tmp_path / "ok.py").write_text(
+        'import litellm\n'
+        'litellm.completion(model="openai/gpt-5")\n'
+        'flag = "DECLAUDE_MODE"\n'
+        'route = "openrouter/anthropical"\n'
+        'poem = "claude-sonnets"\n'
+    )
+    _git(tmp_path, "add", "ok.py")
+    ok = subprocess.run(["sh", str(tmp_path / ".githooks" / "pre-commit")], cwd=tmp_path, capture_output=True)
+    assert ok.returncode == 0
+
+    # Provider-only route without model version must be blocked
+    (tmp_path / "bad_route.py").write_text('provider = "openrouter/anthropic"\n')
+    _git(tmp_path, "add", "bad_route.py")
+    bad1 = subprocess.run(["sh", str(tmp_path / ".githooks" / "pre-commit")], cwd=tmp_path, capture_output=True)
+    assert bad1.returncode == 1
+    _git(tmp_path, "rm", "--cached", "bad_route.py")
+    (tmp_path / "bad_route.py").unlink()
+
+    # ANTHROPIC_BASE_URL must be blocked
+    (tmp_path / "cfg.env").write_text("ANTHROPIC_BASE_URL=https://proxy.example.invalid\n")
+    _git(tmp_path, "add", "cfg.env")
+    bad2 = subprocess.run(["sh", str(tmp_path / ".githooks" / "pre-commit")], cwd=tmp_path, capture_output=True)
+    assert bad2.returncode == 1

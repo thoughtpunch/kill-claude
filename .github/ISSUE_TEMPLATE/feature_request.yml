@@ -1,0 +1,18 @@
+name: Feature request
+description: Propose a new scanner rule, migration target, or CLI/library capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What gap are you running into?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the CLI flag, library function, or scanner behavior you'd like to see.
+    validations:
+      required: true

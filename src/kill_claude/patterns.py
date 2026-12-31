@@ -44,10 +44,25 @@ PRUNE_DIRS: frozenset[str] = frozenset({
 # Regex patterns matched in source files / manifests / workflows
 BANNED_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("anthropic_api_key", re.compile(r"\bsk-ant-(?:api|admin|oat)[A-Za-z0-9_-]{10,}")),
-    ("claude_model", re.compile(r"\bclaude-(?:(?:sonnet|opus|haiku)-\d|\d)[\w.-]*", re.I)),
-    ("claude_reference", re.compile(r"(?<![\w-])(?:claude|anthropic)(?![\w-])", re.I)),
+    ("claude_model", re.compile(r"\bclaude-(?:(?:sonnet|opus|haiku)(?:-\d[\w.-]*)?|\d[\w.-]*)\b", re.I)),
+    (
+        "anthropic_provider_route",
+        re.compile(
+            r"\b(?:anthropic|bedrock/anthropic|vertex_ai|openrouter/anthropic|litellm_proxy/anthropic)"
+            r"[/:](?:anthropic\.)?claude(?:-[a-z0-9._-]+)?\b|\b(?:bedrock|vertex_ai|openrouter)/anthropic\b",
+            re.I,
+        ),
+    ),
+    (
+        "claude_reference",
+        # Case-sensitive boundaries avoid matching "misanthropic" / "Claudette" / "kill-claude" while catching
+        # camelCase/PascalCase/snake_case identifiers like ClaudeClient, useClaudeClient, anthropicClient, claude_client.
+        re.compile(
+            r"(?<!kill-)(?<!kill_)(?:(?<![A-Za-z])(?:[Cc]laude|CLAUDE|[Aa]nthropic|ANTHROPIC)|(?<=[a-z])(?:Claude|Anthropic))(?![a-z])"
+        ),
+    ),
     ("anthropic_endpoint", re.compile(r"\bapi\.anthropic\.com\b", re.I)),
-    ("anthropic_env_var", re.compile(r"\bANTHROPIC_API_KEY\b|\bCLAUDE_CODE_[A-Z0-9_]+\b")),
+    ("anthropic_env_var", re.compile(r"\b(?:ANTHROPIC|CLAUDE)_[A-Z0-9_]+\b")),
     ("anthropic_js_sdk", re.compile(r"""['"]@anthropic-ai/[a-z0-9._-]+['"]|['"]@ai-sdk/anthropic['"]|['"]@langchain/anthropic['"]""")),
     ("anthropic_py_sdk", re.compile(r"(?:^|\s)(?:import|from)\s+(?:anthropic|claude_agent_sdk|langchain_anthropic)\b")),
     ("anthropic_go_sdk", re.compile(r"github\.com/anthropics/anthropic-sdk-go")),

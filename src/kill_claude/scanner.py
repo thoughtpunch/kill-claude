@@ -280,7 +280,7 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
     content = subprocess.run(
         ["git", "-C", str(root), "log", "--all", "--format=%H", "--no-ext-diff",
          "--no-textconv", "--diff-filter=AM", "-G",
-         r"ANTHROPIC_API_KEY|CLAUDE_CODE_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|api\.anthropic\.com",
+         r"(^|[^[:alnum:]_])(ANTHROPIC|CLAUDE)_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|api\.anthropic\.com",
          "--", ":!.kill-claude/*", ":!.githooks/pre-commit", ":!.githooks/commit-msg",
          ":!.github/workflows/block-anthropic.yml", ":!.gitlab/ci/block-anthropic.yml"],
         capture_output=True, check=False,

@@ -703,8 +703,16 @@ def sweep_machine(
         raw_link = os.readlink(codex_agents)
         src = (codex_agents.parent / raw_link).resolve()
         canonical = home / ".agents" / "AGENTS.md"
-        if not src.is_relative_to(home):
-            result.warnings.append("External instruction link requires manual review")
+        if not src.is_relative_to(home) or not src.is_file():
+            result.warnings.append("External or missing instruction link requires manual review")
+            return result
+        is_approved_machine_target = (
+            src.is_relative_to(home / ".claude") and src.suffix.lower() == ".md"
+        )
+        if not is_approved_machine_target:
+            result.warnings.append(
+                "Codex instruction link resolves outside approved ~/.claude instruction files (kept machine state for manual review)."
+            )
             return result
         _ensure_safe_dest(canonical, home)
         if src.is_file() and canonical.exists() and canonical.read_text() != _neutralize_markdown(src.read_text()):

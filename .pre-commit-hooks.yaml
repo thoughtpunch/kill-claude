@@ -1,0 +1,7 @@
+- id: kill-claude-scan
+  name: Block Claude/Anthropic configs, keys, SDKs, and routes
+  description: Scan repository working tree for Claude/Anthropic files, API keys, env vars, SDKs, and provider routes.
+  entry: kill-claude scan --no-history .
+  language: python
+  pass_filenames: false
+  always_run: true

@@ -351,6 +351,8 @@ def open_statement_pr(
     dest_checks: set[str] = set()
     if with_sweep:
         for row in _inventory(repo):
+            existing_agents = next((d for d in row.destinations if d.name.lower() == "agents.md"), None)
+            target_agents = existing_agents or (row.parent / "AGENTS.md")
             for source in row.sources + row.links:
                 if source.name.lower() == ".mcp.json":
                     res.error = "Review MCP credentials and migrate separately before publication."
@@ -392,7 +394,7 @@ def open_statement_pr(
                 if source in row.links:
                     dest_checks.add(relative)
                 if sl == "claude.md":
-                    dest_checks.add(str((row.parent / "AGENTS.md").relative_to(repo)))
+                    dest_checks.add(str(target_agents.relative_to(repo)))
                 elif sl == ".claude" and source.is_dir() and not source.is_symlink():
                     dest_skills = row.parent / ".agents" / "skills"
                     dest_checks.add(str(dest_skills.relative_to(repo)))
@@ -417,6 +419,9 @@ def open_statement_pr(
                 elif sl == ".claude-plugin":
                     dest_checks.add(str((row.parent / "plugin.json").relative_to(repo)))
                     dest_checks.add(str((row.parent / ".codex-plugin/plugin.json").relative_to(repo)))
+            paths.add(str(target_agents.relative_to(repo)))
+            for dest in row.destinations:
+                paths.add(str(dest.relative_to(repo)))
             for name in ("AGENTS.md", ".agents/skills", "plugin.json", ".codex-plugin/plugin.json"):
                 paths.add(str((row.parent / name).relative_to(repo)))
     if with_docs:

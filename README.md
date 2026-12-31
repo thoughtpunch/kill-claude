@@ -1,32 +1,38 @@
 # kill-claude
 
+[![CI](https://github.com/thoughtpunch/kill-claude/actions/workflows/ci.yml/badge.svg)](https://github.com/thoughtpunch/kill-claude/actions/workflows/ci.yml)
+[![Policy Check](https://github.com/thoughtpunch/kill-claude/actions/workflows/block-anthropic.yml/badge.svg)](https://github.com/thoughtpunch/kill-claude/actions/workflows/block-anthropic.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
 
-A safe, auditable CLI and interactive TUI to **migrate repositories and developer machines off Claude / Anthropic** onto vendor-neutral [`AGENTS.md`](https://github.com/agentsmd/agents.md), `.agents/`, and `.codex/` workflows — and keep Claude/Anthropic traces out going forward.
+> **Unofficial & Unaffiliated Notice:** `kill-claude` is an independent open-source migration and policy tool. It is not affiliated with, endorsed by, or sponsored by Anthropic, PBC.
+
+A Python library, CLI, and interactive TUI to **migrate repositories and developer machines off Claude / Anthropic** onto vendor-neutral [`AGENTS.md`](https://github.com/agentsmd/agents.md), `.agents/`, and `.codex/` workflows — and keep Claude/Anthropic traces out going forward.
 
 ---
 
 ## Why
 
-A recurring 2026 pattern — silent model degradation (June), covert prompt-steganography tracking in Claude Code (July), asymmetric restrictions on external AI research and silent Opus 5.6 modifications (December), and undisclosed device fingerprinting in Claude Desktop (`Umber Finch`, followed by `Glistening Summit` and `Sift`) — broke the trust required to give an AI vendor shell, filesystem, and repository access.
+In 2026, independent reverse-engineering exposed undisclosed prompt-steganography tracking in Claude Code, Anthropic confirmed undisclosed device inspection in Claude Desktop (`Umber Finch`), admitted silently degrading model responses starting in June, enacted asymmetric restrictions blocking external LLM pretraining research, and drew developer reports of Opus 5.6 silently editing code and research data (while independent checks also found a disabled `Glistening Summit` fingerprinting component in `20.3155.2` and third-party Sift login fingerprinting).
 
-No single cloud LLM vendor is above scrutiny. Standardizing on open `AGENTS.md` and `.agents/` formats lets you leave Claude cleanly today while staying free to switch between cloud or self-hosted/open-weight models tomorrow.
+Neither OpenAI nor Google is above scrutiny either, and self-hosted open-weight models are a longer-term path. Moving your repos to open `AGENTS.md` and `.agents/` formats lets you leave Claude cleanly today without locking into the next vendor.
 
-**[Read the full statement and sourced timeline → `STATEMENT.md`](STATEMENT.md)**
+**[Read the full statement, timeline, and community quotes → `STATEMENT.md`](STATEMENT.md)**
 
 ---
 
 ## What This Does
 
-`kill-claude` gives you five explicit, dry-run-first commands (available both as a CLI and an interactive Textual TUI):
+`kill-claude` provides five commands (via CLI, Python library API, and interactive Textual TUI):
 
-| Command | What It Does | Safety Guarantees |
-| :--- | :--- | :--- |
-| **`scan`** | Audits a repository (including nested repos, dotfiles, lockfiles, manifests, workflows, and Git history) plus optional `--machine` paths for every Claude/Anthropic trace. | Read-only; redacts secret snippets; separates benign `#DeClaude` doc prose (`informational_matches`) from blocking findings (`content_matches`); metadata-only macOS Keychain check. |
-| **`sweep`** | Migrates `CLAUDE.md` → `AGENTS.md`, `.claude/skills/` & `.claude/commands/` → `.agents/skills/`, `.claude-plugin/` → native `plugin.json` + `.codex-plugin/plugin.json`, and `.mcp.json` → `.agents/mcp_config.json` + `.codex/config.toml` before removing the old Claude files. | Dry-run by default; creates a private (`0600`) `.tar.gz` backup before editing; promotes valid `AGENTS.md -> CLAUDE.md` reverse symlinks before deletion (refusing chains to non-instruction files like `.env`); preserves unmigrated files/settings/extensions by default. |
-| **`history`** | Rewrites Git history via [`git-filter-repo`](https://github.com/newren/git-filter-repo) to purge historical `CLAUDE.md`/`.claude/` paths and strip `Co-Authored-By: Claude` / `Generated with Claude Code` trailers. Optional flags add `--rewrite-authors` (`--mailmap`), `--prune-claude-branches`, and `--include-mcp-workflows`. | Dry-run by default; refuses dirty working trees; creates a full `git clone --mirror` backup first; preserves human co-authors (e.g., "Claude Monet"); never auto-force-pushes (prints explicit OID-bound `--force-with-lease` commands). |
-| **`guard`** | Installs forward-looking bans: GitHub Actions workflow, GitLab CI template, `.pre-commit-config.yaml`, native `.githooks/` (`pre-commit` + `commit-msg`), and native linter/dependency ban fragments for the **Top 20 languages & frameworks**. | Never overwrites customized workflows or existing hook setups without `--overwrite`; unconditionally blocks `sk-ant-*` keys across all staged files. |
-| **`pr`** | Runs a clean migration branch, idempotently adds a dated `#DeClaude` policy note to `README.md` and `CHANGELOG.md`, pushes, and opens a GitHub PR via `gh`. | Dry-run by default; verifies clean tree, exact base SHA against live `origin/<base>`, non-ignored destinations, and scoped staging; never alters your `LICENSE` (optional `--mitnc-note` adds an informational review link only). |
+| Command | Mode Default | What It Does | Safety Guarantees |
+| :--- | :--- | :--- | :--- |
+| **`scan`** | Read-only | Audits a repository (including nested repos, dotfiles, lockfiles, manifests, workflows, and Git history) plus optional `--machine` paths for `sk-ant-*` API keys, all `ANTHROPIC_*`/`CLAUDE_*` env vars, SDK imports, model IDs, LiteLLM/OpenRouter/Vertex/Bedrock Claude routes (`anthropic/claude-*`, `bedrock/anthropic.claude-*`, `vertex_ai/claude-*`), and `claude`/`anthropic` identifiers & mentions. | Read-only; redacts secret snippets; separates benign `#DeClaude` doc prose (`informational_matches`) from blocking findings (`content_matches`); metadata-only macOS Keychain check. |
+| **`sweep`** | Dry-run (`--apply` writes) | Migrates `CLAUDE.md` → `AGENTS.md`, `.claude/skills/` & `.claude/commands/` → `.agents/skills/`, `.claude-plugin/` → native `plugin.json` + `.codex-plugin/plugin.json`, and `.mcp.json` → `.agents/mcp_config.json` + `.codex/config.toml` before removing the old Claude files. | Creates a private (`0600`) `.tar.gz` backup before editing; promotes valid `AGENTS.md -> CLAUDE.md` reverse symlinks before deletion (refusing chains to non-instruction files like `.env`); preserves unmigrated files/settings/extensions by default. |
+| **`history`** | Dry-run (`--apply` rewrites) | Rewrites Git history via [`git-filter-repo`](https://github.com/newren/git-filter-repo) to purge historical `CLAUDE.md`/`.claude/` paths and strip `Co-Authored-By: Claude` / `Generated with Claude Code` trailers. Optional flags add `--rewrite-authors` (`--mailmap`), `--prune-claude-branches`, and `--include-mcp-workflows`. | Refuses dirty working trees; creates a full `git clone --mirror` backup first; preserves human co-authors (e.g., "Claude Monet"); never auto-force-pushes (prints explicit OID-bound `--force-with-lease` commands). |
+| **`guard`** | Writes (`--dry-run` previews) | Installs forward-looking bans: GitHub Actions workflow, GitLab CI template, `.pre-commit-config.yaml`, native `.githooks/` (`pre-commit` + `commit-msg`), and native linter/dependency ban fragments for the **Top 20 languages & frameworks**. | Never overwrites any differing existing workflow, hook, or config file without `--overwrite`; scans all staged text files (including custom `.githooks/*.sh`) for `sk-ant-*` keys (`git grep -I`). |
+| **`pr`** | Dry-run (`--apply` publishes) | Runs a clean migration branch, idempotently adds a dated `#DeClaude` policy note to `README.md` and `CHANGELOG.md`, pushes, and opens a GitHub PR via `gh`. | Verifies clean tree, exact base SHA against live `origin/<base>`, non-ignored destinations, case-preserving `AGENTS.md`/`agents.md` staging, and scoped index verification; never alters your `LICENSE` (optional `--mitnc-note` adds an informational review link only). |
 
 **What this intentionally does *not* do:**
 - Does **not** silently edit your application source code, dependencies, or CI workflows — those are reported for deliberate manual review.
@@ -38,20 +44,44 @@ No single cloud LLM vendor is above scrutiny. Standardizing on open `AGENTS.md` 
 ## Quickstart
 
 ```bash
-# Launch the interactive TUI in the current repository
+# Run directly with uvx (zero global install)
 uvx --from git+https://github.com/thoughtpunch/kill-claude kill-claude
 
-# Or run headless CLI commands
+# Or headless CLI commands
 kill-claude scan . --machine          # Read-only audit (repo + git history + local machine)
 kill-claude sweep .                   # Dry-run preview of migration & removal
 kill-claude sweep . --apply           # Migrate CLAUDE.md/.claude/.mcp.json -> AGENTS.md/.agents/.codex
 # Review and commit the sweep first
 kill-claude history . --apply         # Mirror-backup + git-filter-repo purge of Claude paths & Co-Authored-By trailers
 kill-claude history . --apply --rewrite-authors --prune-claude-branches --include-mcp-workflows  # Opt-in deep history cleanup
-kill-claude guard .                   # Auto-detect stacks & install CI + git hooks + native linter bans
-kill-claude guard . --all-stacks      # Install ban configs for all Top-20 languages & frameworks
+kill-claude guard . --dry-run         # Preview CI + git hooks + native linter bans
+kill-claude guard .                   # Auto-detect stacks & install guards (use --all-stacks for all Top-20)
 kill-claude pr . --mitnc-note         # Dry-run preview of a #DeClaude statement PR (README + CHANGELOG + sweep)
 kill-claude pr . --with-guards --mitnc-note --apply  # Commit, push branch, and open the PR via `gh`
+```
+
+*(Note: In the interactive TUI, guard installation defaults to dry-run preview; uncheck the dry-run box on Tab 4 to write guard files.)*
+
+---
+
+## Python Library API
+
+`kill-claude` is a typed Python library (`py.typed`, Python 3.11+) that you can embed in custom migration scripts or internal compliance tools:
+
+```python
+from pathlib import Path
+import kill_claude
+
+# 1. Read-only audit
+report = kill_claude.scan_repo(Path("."), include_history=True)
+print(report.is_clean, report.banned_files, len(report.content_matches))
+
+# 2. Preview or apply migration (creates private 0600 backup on apply)
+result = kill_claude.sweep_repo(Path("."), dry_run=True)
+
+# 3. Auto-detect stacks and preview guard files
+stacks = kill_claude.detect_stacks(Path("."))
+guards = kill_claude.install_guards(Path("."), stack_ids=stacks, dry_run=True)
 ```
 
 ---
@@ -86,17 +116,17 @@ kill-claude pr . --with-guards --mitnc-note --apply  # Commit, push branch, and 
 ## What a Clean Scan Covers
 
 - `scan` walks nested repositories and checks supported text files, including dotenv files, ignore rules, common lockfiles, manifests (`Pipfile`, `pyproject.toml`, `requirements*.txt`, `go.sum`, etc.), and workflow definitions.
-- History checks look for banned configuration paths, `claude[bot]` identities, prohibited attribution trailers, local `claude/*` branches, and commits adding known key, workflow, or endpoint patterns (with unconditional `sk-ant-*` credential scanning across all paths).
+- History checks look for banned configuration paths, `claude[bot]` identities, prohibited attribution trailers, local `claude/*` branches, and commits adding known key, workflow, or endpoint patterns (with `sk-ant-*` credential scanning across all text diffs in history).
 - Prose mentions of Claude or Anthropic inside documentation files (`README.md`, `CHANGELOG.md`, `STATEMENT.md`, `LICENSE`, `NOTICE`, `CONTRIBUTING.md`, etc.) are separated into `informational_matches` so `#DeClaude` statements do not trigger false-dirty scans, while real keys, SDK imports, model IDs, or endpoints inside docs — as well as code files named `README.py` or `license-check.sh` — remain blocking `content_matches`.
 - Exact copies of generated guard files are exempt from working-tree content checks because they contain the prohibited patterns by design.
 - `sweep` operates on the selected repository (run separately per nested repo) and preserves application code, dependency declarations, workflow files, and prose for manual review. `--force-delete` permits removal of unmigrated configuration, including local settings.
-- `history` removes selected paths and message trailers by default (with opt-in flags for `--rewrite-authors`, `--prune-claude-branches`, and `--include-mcp-workflows`). Exit `2` after a rewrite means findings or scan errors remain. Printed push/delete commands use explicit OID-bound leases on the original branch tips; no tags are pushed.
+- `history` removes selected paths and message trailers by default (with opt-in flags for `--rewrite-authors`, `--prune-claude-branches`, and `--include-mcp-workflows`). Exit `1` indicates an execution or historical scan error; exit `2` means working-tree or historical findings remain for manual review. Printed push/delete commands use explicit OID-bound leases on the original branch tips; no tags are pushed.
 
 ---
 
 ## Related Projects & Scope Boundary
 
-`kill-claude` focuses on the **cleanest, safest, inspectable transfer off Claude today**: migrating repo/user configs to `AGENTS.md` / `.agents/` / `.codex/`, opening clean `#DeClaude` statement PRs, installing forward-looking CI/hook/linter guards, and reporting any remaining traces honestly. It intentionally does **not** bundle, vendor, or auto-install external archival, uninstaller, or forensic tools. Use these dedicated community projects directly when you need their scope:
+`kill-claude` focuses on **immediate, recoverable migration off Claude**: migrating repo/user configs to `AGENTS.md` / `.agents/` / `.codex/`, opening `#DeClaude` statement PRs, installing forward-looking CI/hook/linter guards, and reporting remaining traces honestly. It intentionally does **not** bundle, vendor, or auto-install external archival, uninstaller, or forensic tools. Use these dedicated community projects directly when you need their scope:
 
 | Project | License | What It Covers (Separate Scope) |
 | :--- | :--- | :--- |
@@ -123,12 +153,12 @@ Local repo/machine tooling cannot reach hosted services or OS secret stores. Com
 
 | Component | Prior Art Reused | Why |
 | :--- | :--- | :--- |
-| **Git History Rewriting** | [`newren/git-filter-repo`](https://github.com/newren/git-filter-repo) (13.6k★) | Official Git-recommended history rewriter — faster and vastly safer than custom plumbing. `kill-claude` wraps it with a mandatory `git clone --mirror` backup and never auto-force-pushes. |
-| **Interactive TUI** | [`Textualize/textual`](https://github.com/Textualize/textual) (37.9k★, MIT) | Modern cross-platform Python TUI with checkboxes, tabs, live scan logs, and explicit confirmation gates. |
+| **Git History Rewriting** | [`newren/git-filter-repo`](https://github.com/newren/git-filter-repo) (13.6k★) | Official Git-recommended history rewriter — avoids fragile custom git plumbing. `kill-claude` wraps it with a mandatory `git clone --mirror` backup and never auto-force-pushes. |
+| **Interactive TUI** | [`Textualize/textual`](https://github.com/Textualize/textual) (37.9k★, MIT) | Cross-platform Python TUI with checkboxes, tabs, live scan logs, and explicit confirmation gates. |
 | **Agent Instructions** | [`agentsmd/agents.md`](https://github.com/agentsmd/agents.md) (26.2k★, MIT) | Open `AGENTS.md` standard natively read by Antigravity, Codex, opencode, and other harnesses. |
 | **Agent Skills** | [`vercel-labs/skills`](https://github.com/vercel-labs/skills) (45.7k★, MIT) | Open `.agents/skills/<name>/SKILL.md` format shared across harnesses. |
 | **Git Hook Enforcement** | [`pre-commit/pre-commit`](https://github.com/pre-commit/pre-commit) (15.7k★, MIT) + native `.githooks/` | Zero-dependency shell hooks + `.pre-commit-config.yaml` + GitHub Actions & GitLab CI workflows. |
-| **Built Here** | `kill-claude` CLI & TUI | Unifies scanning, safe migration (including reverse-symlink rescue and `.mcp.json` dual-emit), history scrubbing, machine cleanup, `#DeClaude` statement PRs, and Top-20 stack ban generation in one workflow. |
+| **Built Here** | `kill-claude` Library, CLI & TUI | Unifies scanning, safe migration (including reverse-symlink rescue and `.mcp.json` dual-emit), history scrubbing, machine cleanup, `#DeClaude` statement PRs, and Top-20 stack ban generation in one workflow. |
 
 ---
 
@@ -138,9 +168,14 @@ Local repo/machine tooling cannot reach hosted services or OS secret stores. Com
 - Unsupported local instructions, ignore files, symlinked sources, or conflicting configurations are kept for manual review by default. Review any warnings before opting to delete them.
 - Scan results do not include source-line snippets. Exit code `0` is a clean completed scan, `1` indicates findings, and `2` indicates an incomplete scan. Sweep and guard return `2` if warnings or conflicts remain.
 - Native linter fragments are **generated**, not automatically integrated or validated as active. Follow the instructions in each fragment and configure your CI to invoke the corresponding linter. GitLab CI requires importing its generated workflow from the root pipeline. A generated CI workflow is not a required check unless the repository owner configures branch protection.
-- Local hooks inspect the entire Git index, including existing tracked content. They are advisory safeguards, not proof that an AI provider cannot be accessed. Stack detection searches monorepos, but native configuration fragments and shell scripts may still need project-specific paths and integration.
+- Local hooks inspect the entire Git index (text files via `git grep -I`), including existing tracked content. They are advisory safeguards, not proof that an AI provider cannot be accessed. Stack detection searches monorepos, but native configuration fragments and shell scripts may still need project-specific paths and integration.
 
 ---
+
+## Contributing & Security
+
+- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- Report security issues privately per [SECURITY.md](SECURITY.md).
 
 ## Development
 

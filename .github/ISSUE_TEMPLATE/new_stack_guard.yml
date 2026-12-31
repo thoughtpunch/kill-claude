@@ -1,0 +1,25 @@
+name: New stack guard
+description: Request or propose an Anthropic/Claude ban guard for an additional language or framework
+labels: ["enhancement", "guards"]
+body:
+  - type: input
+    id: stack
+    attributes:
+      label: Language / framework
+      placeholder: "e.g., Scala / sbt, Zig, Haskell"
+    validations:
+      required: true
+  - type: textarea
+    id: packages
+    attributes:
+      label: Anthropic / Claude packages or SDKs to block
+      description: List package names, import paths, or manifest files.
+    validations:
+      required: true
+  - type: textarea
+    id: tool
+    attributes:
+      label: Preferred native linter or build check
+      description: e.g., Scalafix, dependency ban plugin, or manifest check script.
+    validations:
+      required: false

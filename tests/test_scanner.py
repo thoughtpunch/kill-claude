@@ -133,3 +133,57 @@ def test_scan_machine_detects_darwin_keychain_metadata_only(tmp_path: Path, monk
     items = review_only_machine_paths(tmp_path, include_keychain=True)
     assert "keychain:Claude Code-credentials" in items
     assert called and "-w" not in called[0]
+
+
+def test_scanner_catches_all_anthropic_claude_envs_litellm_routes_and_compound_ids(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "ANTHROPIC_BASE_URL=https://proxy.example.invalid\n"
+        "ANTHROPIC_MODEL=claude-sonnet\n"
+        "CLAUDE_API_KEY=dummy\n"
+    )
+    route_cases = {
+        "r1.py": 'litellm.completion(model="anthropic/claude-3-7-sonnet")\n',
+        "r2.py": 'litellm.completion(model="vertex_ai/claude-3-5-sonnet")\n',
+        "r3.py": 'litellm.completion(model="bedrock/anthropic.claude-3-5-sonnet")\n',
+        "r4.py": 'litellm.completion(model="openrouter/anthropic/claude-opus-4")\n',
+    }
+    id_cases = {
+        "id1.py": "claude_client = make_client()\n",
+        "id2.py": "ClaudeClient = object\n",
+        "id3.py": "useClaudeClient = True\n",
+        "id4.py": "anthropicClient = None\n",
+    }
+    for fname, body in (route_cases | id_cases).items():
+        (tmp_path / fname).write_text(body)
+
+    # Unrelated litellm OpenAI call and near-miss words must NOT trigger findings
+    (tmp_path / "clean.py").write_text(
+        'import litellm\n'
+        'litellm.completion(model="openai/gpt-5")\n'
+        'author = "Claudette"\n'
+        'mood = "misanthropic"\n'
+        'flag = "DECLAUDE_MODE"\n'
+        'route1 = "vertex_ai/claudette"\n'
+        'route2 = "openrouter/anthropical"\n'
+    )
+    # Near-miss hyphenated prose must NOT match claude_model (only informational claude_reference)
+    (tmp_path / "notes.md").write_text('Studying claude-sonnets in literature.\n')
+    # Consumer .pre-commit-config.yaml referencing kill-claude itself must NOT self-block!
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        "repos:\n"
+        "  - repo: https://github.com/thoughtpunch/kill-claude\n"
+        "    rev: v0.3.0\n"
+        "    hooks:\n"
+        "      - id: kill-claude-scan\n"
+    )
+
+    report = scan_repo(tmp_path, include_history=False)
+    assert not report.is_clean
+    assert sum(1 for m in report.content_matches if m.path == ".env" and m.rule == "anthropic_env_var") == 3
+    for fname in route_cases:
+        assert any(m.path == fname and m.rule == "anthropic_provider_route" for m in report.content_matches), fname
+    for fname in id_cases:
+        assert any(m.path == fname and m.rule == "claude_reference" for m in report.content_matches), fname
+    assert all(m.path != "clean.py" for m in report.content_matches)
+    assert all(m.path != "notes.md" for m in report.content_matches)
+    assert all(m.path != ".pre-commit-config.yaml" for m in report.content_matches)

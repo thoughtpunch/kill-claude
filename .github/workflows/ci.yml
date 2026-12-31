@@ -4,17 +4,56 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
+    name: Test (Python ${{ matrix.python-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install git-filter-repo (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y git-filter-repo
+
+      - name: Install git-filter-repo (macOS)
+        if: runner.os == 'macOS'
+        run: brew install git-filter-repo
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Lint
+        run: uv run ruff check src tests
+
+      - name: Test
+        run: uv run pytest -v
+
+  package:
+    name: Build & Verify Wheel/Sdist
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Install git-filter-repo
-        run: sudo apt-get update && sudo apt-get install -y git-filter-repo
-      - name: Install dependencies
-        run: uv sync --extra dev
-      - name: Lint
-        run: uv run ruff check src tests
-      - name: Test
-        run: uv run pytest -v
+        with:
+          python-version: "3.12"
+      - name: Build distributions
+        run: uv build
+      - name: Validate metadata with twine
+        run: uvx twine check dist/*
+      - name: Smoke-test wheel install
+        run: uvx --from dist/*.whl kill-claude --version

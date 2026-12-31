@@ -2,17 +2,38 @@
 
 All notable changes to `kill-claude` will be documented in this file.
 
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.3.0] - 2026-12-30
+
+### Added
+- **Public Python library API (`kill_claude.__all__`) & PEP 561 `py.typed`:** Exports `scan_repo`, `scan_git_history`, `scan_machine`, `sweep_repo`, `sweep_machine`, `rewrite_git_history`, `install_guards`, `detect_stacks`, `open_statement_pr`, `render_statement`, `update_statement_docs`, `TOP_20_STACKS`, and all typed result dataclasses.
+- **Public [`STATEMENT.md`](STATEMENT.md):** Sourced 2026 timeline, developer/researcher reactions, and vendor-neutral rationale linked from `README.md`.
+- **Deep opt-in history flags (`kill-claude history`):** `--rewrite-authors` (`--mailmap` with `--author-name`/`--author-email`), `--prune-claude-branches` (pruned post-`git-filter-repo` with OID-bound `--force-with-lease` remote delete hints), and `--include-mcp-workflows` (`.mcp.json` + `.github/workflows/claude*.yml`).
+- **Broadened codebase & guard detection:** Scans all `ANTHROPIC_*` / `CLAUDE_*` env vars, LiteLLM / OpenRouter / Vertex / Bedrock Claude routing strings (`anthropic/claude-*`, `bedrock/anthropic.claude-*`, `vertex_ai/claude-*`, `openrouter/anthropic/*`), camelCase/snake_case identifiers (`ClaudeClient`, `useClaudeClient`, `claude_client`), `LICENSE`, `Pipfile`, `.mdx/.rst/.adoc`, and metadata-only macOS Keychain existence checks (`security find-generic-password`, never `-w`).
+- **OSS governance & PyPI Trusted Publishing:** Added `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, GitHub issue/PR templates, `.github/dependabot.yml`, multi-Python/macOS CI + wheel build verification, and tokenless OIDC `.github/workflows/publish.yml`.
+
+### Fixed
+- **Symlink exfiltration protection:** Both repo and machine reverse-symlink rescue refuse chains resolving outside approved `CLAUDE.md` / `.claude/*.md` targets (e.g., `AGENTS.md -> CLAUDE.md -> .env`).
+- **Statement PR publication safety:** Unified dry-run/apply pre-flight, fail-closed live `origin/<base>` SHA verification via `git ls-remote`, `.gitignore` destination checks via `git check-ignore --stdin -z` (including nested skills and case-preserving `agents.md`), and credential-redacted stderr.
+- **Guard overwrite & credential coverage:** Never overwrites any differing existing workflow/hook without `--overwrite`; unconditionally scans all staged text files (including custom `.githooks/*.sh`) and Git history for `sk-ant-*` keys.
+- **Informational doc separation:** Benign `#DeClaude` prose in Markdown/doc files reports under `informational_matches` while keys, SDK imports, endpoints, and code files (`README.py`, `license-check.sh`) remain blocking `content_matches`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
-- **`kill-claude pr` command & TUI Tab 5 (`Open Statement PR`):** Creates a branch, optionally runs `sweep` and `guard`, idempotently updates `README.md` and `CHANGELOG.md` with a dated `#DeClaude` statement (covering privacy/telemetry, research freedom, and developer autonomy), and opens a PR via `gh` (dry-run by default).
-- Verified `#DeClaude` ecosystem references (`the-shop/mitnc`, `LiteLoaderCC/claude-risk-control-report`, `LiteLoaderCC/LiteloaderCC`), opt-in `--mitnc-note` informational checklist (never silently relicenses), and safe opt-in `--mention-org` (`@anthropics` only).
+- **`kill-claude pr` command & TUI Tab 5 (`Open Statement PR`):** Creates a branch, optionally runs `sweep` and `guard`, idempotently updates `README.md` and `CHANGELOG.md` with a dated `#DeClaude` statement, and opens a PR via `gh` (dry-run by default).
+- Verified `#DeClaude` ecosystem references (`the-shop/mitnc`, `LiteLoaderCC/claude-risk-control-report`), opt-in `--mitnc-note` informational checklist (never silently relicenses), and safe opt-in `--mention-org` (`@anthropics` only).
 
 ## [0.1.0] - 2026-12-30
 
 ### Added
 - Initial public release of `kill-claude` CLI and interactive Textual TUI.
 - **Scanner:** Detects Claude/Anthropic config files (`CLAUDE.md`, `.claude/`, `.claude-plugin/`, `.mcp.json`), SDK imports/dependencies, API key patterns (`sk-ant-*`), git history commits/trailers, and local machine traces (`~/.claude*`, Claude Desktop app).
-- **Sweeper & Migrator:** Safely promotes reverse symlinks (`AGENTS.md -> CLAUDE.md`), migrates skills/commands/MCPs to vendor-neutral `AGENTS.md`, `.agents/`, and `.codex/`, and removes Anthropic traces (with optional `--machine` archive + cleanup).
+- **Sweeper & Migrator:** Promotes reverse symlinks (`AGENTS.md -> CLAUDE.md`), migrates skills/commands/MCPs to vendor-neutral `AGENTS.md`, `.agents/`, and `.codex/`, and removes Anthropic traces (with optional `--machine` archive + cleanup).
 - **Git History Rewriter:** Wraps `git-filter-repo` with mandatory pre-rewrite mirror backup, path purging, and commit-message trailer stripping (`Co-Authored-By: Claude`, `Generated with Claude Code`).
-- **Top-20 Language & Framework Guards:** Auto-detects project stacks and generates idiomatic ban rules + GitHub Actions, GitLab CI, `.pre-commit-config.yaml`, and native `.githooks/{pre-commit,commit-msg}` blocking Claude/Anthropic commits, files, skills, plugins, and SDKs going forward.
+- **Top-20 Language & Framework Guards:** Auto-detects project stacks and generates idiomatic ban rules + GitHub Actions, GitLab CI, `.pre-commit-config.yaml`, and native `.githooks/{pre-commit,commit-msg}`.
+
+[0.3.0]: https://github.com/thoughtpunch/kill-claude/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/thoughtpunch/kill-claude/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/thoughtpunch/kill-claude/releases/tag/v0.1.0

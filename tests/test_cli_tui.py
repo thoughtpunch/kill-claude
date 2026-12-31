@@ -48,12 +48,36 @@ def test_cli_scan_sweep_guard_and_stacks(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_textual_tui_mounts_and_scans(tmp_path: Path) -> None:
+    from textual.widgets import RichLog
+
     (tmp_path / "CLAUDE.md").write_text("# Detect me\n")
-    app = KillClaudeApp(tmp_path)
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        assert app.query_one("#log") is not None
-        assert app.query_one("#stack-list") is not None
+    # Verify layout & clickability at BOTH standard 80x24 and larger 100x35 terminal sizes
+    for size in ((80, 24), (100, 35)):
+        app = KillClaudeApp(tmp_path)
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            log = app.query_one("#log", RichLog)
+            assert app.query_one("#stack-list") is not None
+            assert log.region.height >= 6
+            assert log.region.y + log.region.height <= size[1]
+            assert len(log.lines) >= 2
+
+            await pilot.click("#btn-scan-repo")
+            await pilot.pause()
+            assert len(log.lines) >= 2
+
+            for tab_id, btn_id in (
+                ("sweep", "#btn-run-sweep"),
+                ("history", "#btn-run-history"),
+                ("guards", "#btn-install-guards"),
+                ("statement-pr", "#btn-open-pr"),
+            ):
+                before = len(log.lines)
+                await pilot.click(f"#--content-tab-{tab_id}")
+                await pilot.pause()
+                await pilot.click(btn_id)
+                await pilot.pause()
+                assert len(log.lines) > before, f"Clicking {btn_id} on tab {tab_id} failed at {size}"
 
 
 def test_global_target(tmp_path: Path, monkeypatch) -> None:
