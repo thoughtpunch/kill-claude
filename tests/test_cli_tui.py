@@ -51,10 +51,12 @@ async def test_textual_tui_mounts_and_scans(tmp_path: Path) -> None:
     from textual.widgets import RichLog
 
     (tmp_path / "CLAUDE.md").write_text("# Detect me\n")
-    # Verify layout & clickability at BOTH standard 80x24 and larger 100x35 terminal sizes
+    # Verify instant non-blocking mount + clickability at BOTH 80x24 and 100x35 terminal sizes
     for size in ((80, 24), (100, 35)):
         app = KillClaudeApp(tmp_path)
         async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
             await pilot.pause()
             log = app.query_one("#log", RichLog)
             assert app.query_one("#stack-list") is not None
@@ -63,6 +65,7 @@ async def test_textual_tui_mounts_and_scans(tmp_path: Path) -> None:
             assert len(log.lines) >= 2
 
             await pilot.click("#btn-scan-repo")
+            await app.workers.wait_for_complete()
             await pilot.pause()
             assert len(log.lines) >= 2
 
@@ -76,6 +79,7 @@ async def test_textual_tui_mounts_and_scans(tmp_path: Path) -> None:
                 await pilot.click(f"#--content-tab-{tab_id}")
                 await pilot.pause()
                 await pilot.click(btn_id)
+                await app.workers.wait_for_complete()
                 await pilot.pause()
                 assert len(log.lines) > before, f"Clicking {btn_id} on tab {tab_id} failed at {size}"
 
