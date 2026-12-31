@@ -4,6 +4,12 @@ All notable changes to `kill-claude` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-31
+
+### Fixed
+- **Instant, non-blocking TUI startup & responsive clicks (`tui.py`):** Removed synchronous `detect_stacks()` from `KillClaudeApp.__init__` and moved all scan, sweep, history, guard, and PR operations to background Textual `@work(thread=True)` workers so launching `kill-claude` inside large workspace directories (such as `~/sites`) renders immediately instead of freezing on a blank screen.
+- Non-repo parent directories now open immediately with a clear prompt instead of recursively crawling hundreds of nested repos before the user clicks Scan.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added
@@ -34,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Git History Rewriter:** Wraps `git-filter-repo` with mandatory pre-rewrite mirror backup, path purging, and commit-message trailer stripping (`Co-Authored-By: Claude`, `Generated with Claude Code`).
 - **Top-20 Language & Framework Guards:** Auto-detects project stacks and generates idiomatic ban rules + GitHub Actions, GitLab CI, `.pre-commit-config.yaml`, and native `.githooks/{pre-commit,commit-msg}`.
 
+[0.3.1]: https://github.com/thoughtpunch/kill-claude/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/thoughtpunch/kill-claude/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/thoughtpunch/kill-claude/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/thoughtpunch/kill-claude/releases/tag/v0.1.0
