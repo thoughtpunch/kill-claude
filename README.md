@@ -1,5 +1,6 @@
 # kill-claude
 
+[![PyPI](https://img.shields.io/pypi/v/kill-claude.svg)](https://pypi.org/project/kill-claude/)
 [![CI](https://github.com/thoughtpunch/kill-claude/actions/workflows/ci.yml/badge.svg)](https://github.com/thoughtpunch/kill-claude/actions/workflows/ci.yml)
 [![Policy Check](https://github.com/thoughtpunch/kill-claude/actions/workflows/block-anthropic.yml/badge.svg)](https://github.com/thoughtpunch/kill-claude/actions/workflows/block-anthropic.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
@@ -44,10 +45,20 @@ Neither OpenAI nor Google is above scrutiny either, and self-hosted open-weight 
 ## Quickstart
 
 ```bash
-# Run directly with uvx (zero global install)
-uvx --from git+https://github.com/thoughtpunch/kill-claude kill-claude
+# Run directly from PyPI with uvx (zero global install)
+uvx kill-claude
 
-# Or headless CLI commands
+# Or install globally via pip / Homebrew
+pip install kill-claude
+brew install thoughtpunch/tap/kill-claude
+
+# Or use as a pre-commit hook in .pre-commit-config.yaml:
+#   - repo: https://github.com/thoughtpunch/kill-claude
+#     rev: v0.3.0
+#     hooks:
+#       - id: kill-claude-scan
+
+# Headless CLI commands
 kill-claude scan . --machine          # Read-only audit (repo + git history + local machine)
 kill-claude sweep .                   # Dry-run preview of migration & removal
 kill-claude sweep . --apply           # Migrate CLAUDE.md/.claude/.mcp.json -> AGENTS.md/.agents/.codex
