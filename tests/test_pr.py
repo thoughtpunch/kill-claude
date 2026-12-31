@@ -355,3 +355,90 @@ def test_pr_blocks_symlink_chain_to_ignored_secret_and_missing_remote_base(tmp_p
         ["git", "-C", str(bare2), "for-each-ref", "--format=%(refname:short)"], text=True
     ).splitlines()
     assert refs == ["other"]
+
+
+def test_parse_git_host_and_multihost_pr_urls() -> None:
+    from kill_claude.pr import parse_git_host
+
+    gh = parse_git_host("git@github.com:thoughtpunch/kill-claude.git")
+    assert gh.provider == "github" and gh.label == "GitHub"
+    assert gh.compare_url("main", "feat/x") == "https://github.com/thoughtpunch/kill-claude/compare/main...feat%2Fx?expand=1"
+
+    gl = parse_git_host("https://user:secret@gitlab.com/acme/group/api.git")
+    assert gl.provider == "gitlab" and "secret" not in gl.remote_url
+    assert "/-/merge_requests/new" in (gl.compare_url("main", "declaude") or "")
+
+    bb = parse_git_host("git@bitbucket.org:acme/service.git")
+    assert bb.provider == "bitbucket"
+    assert "/pull-requests/new?" in (bb.compare_url("main", "declaude") or "")
+
+    cb = parse_git_host("https://codeberg.org/acme/tool.git")
+    assert cb.provider == "gitea" and cb.label == "Codeberg"
+
+    # Explicit port preservation + credential/query stripping + Azure SSH normalization
+    gl_port = parse_git_host("HTTPS://user:tok@gitlab.internal:8443/acme/repo.git?private_token=xyz")
+    assert gl_port.provider == "gitlab"
+    assert gl_port.web_base_url == "https://gitlab.internal:8443/acme/repo"
+    assert "tok" not in gl_port.remote_url and "xyz" not in gl_port.remote_url
+
+    az = parse_git_host("git@ssh.dev.azure.com:v3/acme/platform/service")
+    assert az.provider == "azure"
+    assert az.web_base_url == "https://dev.azure.com/acme/platform/_git/service"
+    assert "/pullrequestcreate?" in (az.compare_url("main", "declaude") or "")
+
+
+def test_phased_preflight_blocks_phase1_when_phase2_branch_exists(tmp_path: Path) -> None:
+    from kill_claude.pr import open_phased_prs
+
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "user.name", "Test")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    (tmp_path / "CLAUDE.md").write_text("# Old\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "init")
+    _git(tmp_path, "branch", "chore/declaude-phase-2-guards")
+
+    results = open_phased_prs(tmp_path, dry_run=False)
+    assert any(r.error and "already exists" in r.error for r in results)
+    # Phase 1 branch must NOT have been created because preflight caught Phase 2 conflict first
+    branches = subprocess.check_output(["git", "-C", str(tmp_path), "branch", "--list"], text=True)
+    assert "chore/declaude-phase-1-sweep" not in branches
+
+
+def test_gitlab_push_option_and_two_phase_prs(tmp_path: Path, monkeypatch) -> None:
+    from kill_claude.pr import open_phased_prs
+
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "user.name", "Test Dev")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    (tmp_path / "CLAUDE.md").write_text("# Legacy\n")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n')
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "init")
+    _git(tmp_path, "remote", "add", "origin", "git@gitlab.com:acme/demo.git")
+    head_sha = subprocess.check_output(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True).strip()
+
+    real_run = subprocess.run
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, cwd=None, **kwargs):
+        seen_cmds.append(cmd)
+        if cmd[:2] == ["git", "ls-remote"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{head_sha}\trefs/heads/main\n", stderr="")
+        if cmd[:2] == ["git", "push"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="", stderr="remote: https://gitlab.com/acme/demo/-/merge_requests/7\n"
+            )
+        return real_run(cmd, cwd=cwd, **kwargs)
+
+    # Even with NO glab installed, GitLab push-options create the MR cleanly
+    monkeypatch.setattr("kill_claude.pr.shutil.which", lambda name: None)
+    monkeypatch.setattr("kill_claude.pr.subprocess.run", fake_run)
+
+    results = open_phased_prs(tmp_path, dry_run=False, date_str="2026-12-31")
+    assert len(results) == 2
+    assert all(r.error is None for r in results)
+    assert results[0].branch == "chore/declaude-phase-1-sweep"
+    assert results[1].branch == "chore/declaude-phase-2-guards"
+    assert results[0].pr_url == "https://gitlab.com/acme/demo/-/merge_requests/7"
+    assert any("merge_request.create" in c for c in seen_cmds)

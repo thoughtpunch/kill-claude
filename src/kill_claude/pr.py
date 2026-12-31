@@ -8,6 +8,8 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlparse
 
 from kill_claude.guards.registry import install_guards
 from kill_claude.sweeper import _ensure_safe_dest, _inventory, sweep_repo
@@ -104,6 +106,129 @@ MITNC_NOTE = """\
 """
 
 
+@dataclass(frozen=True)
+class GitHostInfo:
+    provider: str  # "github" | "gitlab" | "bitbucket" | "gitea" | "azure" | "generic" | "none"
+    label: str
+    remote_url: str = ""
+    web_base_url: str = ""
+    host_name: str = ""
+    repo_path: str = ""
+    is_local_path: bool = False
+
+    def compare_url(self, base_branch: str, head_branch: str) -> str | None:
+        if not self.web_base_url:
+            return None
+        b = quote(base_branch, safe="")
+        h = quote(head_branch, safe="")
+        if self.provider == "github":
+            return f"{self.web_base_url}/compare/{b}...{h}?expand=1"
+        if self.provider == "gitlab":
+            return (
+                f"{self.web_base_url}/-/merge_requests/new"
+                f"?merge_request%5Bsource_branch%5D={h}&merge_request%5Btarget_branch%5D={b}"
+            )
+        if self.provider == "bitbucket":
+            return f"{self.web_base_url}/pull-requests/new?source={h}&dest={b}"
+        if self.provider == "gitea":
+            return f"{self.web_base_url}/compare/{b}...{h}"
+        if self.provider == "azure":
+            return f"{self.web_base_url}/pullrequestcreate?sourceRef={h}&targetRef={b}"
+        return f"{self.web_base_url}/compare/{b}...{h}"
+
+
+def _sanitize_url(url: str) -> str:
+    """Strip embedded credentials and sensitive query/fragment tokens from any URL."""
+    raw = url.strip()
+    if "://" not in raw:
+        return re.sub(r"^[^@\s:]+:[^@\s]+@", "", raw)
+    parsed = urlparse(raw)
+    if not parsed.hostname:
+        return _URL_CREDS_RE.sub(r"\1", raw)
+    host_port = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+    return f"{parsed.scheme.lower()}://{host_port}{parsed.path}"
+
+
+def parse_git_host(remote_url: str) -> GitHostInfo:
+    """Detect Git hosting provider and normalized HTTPS web base URL from any SSH/HTTPS remote."""
+    raw = remote_url.strip()
+    if not raw:
+        return GitHostInfo(provider="none", label="Local only")
+
+    host = ""
+    port: int | None = None
+    path = ""
+    scheme = "https"
+
+    # SCP-style SSH: git@gitlab.com:org/sub/repo.git (or user:pass@host:path)
+    scp = re.match(r"^(?:[^@\s]+@)?([A-Za-z0-9._-]+):(.+)$", raw)
+    if scp and "://" not in raw and not raw.startswith("/"):
+        host = scp.group(1).lower()
+        path = scp.group(2).strip("/")
+    elif "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() == "file":
+            return GitHostInfo(provider="generic", label="Git remote", remote_url=parsed.path, is_local_path=True)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        path = parsed.path.strip("/")
+        if parsed.scheme.lower() in {"http", "https"}:
+            scheme = parsed.scheme.lower()
+    else:
+        return GitHostInfo(provider="generic", label="Git remote", remote_url=raw, is_local_path=True)
+
+    if path.endswith(".git"):
+        path = path[:-4]
+
+    # Normalize Azure DevOps SSH (ssh.dev.azure.com:v3/org/project/repo) to HTTPS browser path
+    web_host = host
+    web_path = path
+    if host == "ssh.dev.azure.com":
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 4 and parts[0] == "v3":
+            web_host = "dev.azure.com"
+            web_path = f"{parts[1]}/{parts[2]}/_git/{'/'.join(parts[3:])}"
+
+    netloc = f"{web_host}:{port}" if (port and scheme in {"http", "https"}) else web_host
+    web_base = f"{scheme}://{netloc}/{web_path}" if web_host and web_path else ""
+    safe_remote = web_base or _sanitize_url(raw)
+
+    if host == "github.com" or "github" in host:
+        return GitHostInfo(
+            provider="github", label="GitHub", remote_url=safe_remote, web_base_url=web_base, host_name=host, repo_path=path
+        )
+    if host == "gitlab.com" or "gitlab" in host:
+        return GitHostInfo(
+            provider="gitlab", label="GitLab", remote_url=safe_remote, web_base_url=web_base, host_name=host, repo_path=path
+        )
+    if host == "bitbucket.org" or "bitbucket" in host:
+        return GitHostInfo(
+            provider="bitbucket", label="Bitbucket", remote_url=safe_remote, web_base_url=web_base, host_name=host, repo_path=path
+        )
+    if host in {"codeberg.org"} or "gitea" in host or "forgejo" in host:
+        lbl = "Codeberg" if host == "codeberg.org" else "Gitea/Forgejo"
+        return GitHostInfo(
+            provider="gitea", label=lbl, remote_url=safe_remote, web_base_url=web_base, host_name=host, repo_path=path
+        )
+    if "dev.azure.com" in host or "visualstudio.com" in host:
+        return GitHostInfo(
+            provider="azure", label="Azure DevOps", remote_url=safe_remote, web_base_url=web_base, host_name=web_host, repo_path=web_path
+        )
+    return GitHostInfo(
+        provider="generic", label=host or "Git remote", remote_url=safe_remote, web_base_url=web_base, host_name=host, repo_path=path
+    )
+
+
+def detect_git_host(repo: Path) -> GitHostInfo:
+    """Detect the hosting provider for a repository's 'origin' remote."""
+    if not (repo / ".git").exists():
+        return GitHostInfo(provider="none", label="Local only")
+    out = _run(["git", "remote", "get-url", "origin"], cwd=repo, timeout=10)
+    if out.returncode != 0 or not out.stdout.strip():
+        return GitHostInfo(provider="none", label="No origin remote")
+    return parse_git_host(out.stdout.strip())
+
+
 @dataclass
 class StatementPRResult:
     repo: Path
@@ -115,12 +240,14 @@ class StatementPRResult:
     pr_body: str = ""
     pr_comment: str = ""
     pr_url: str | None = None
+    pr_manual_url: str | None = None
+    pr_host: str | None = None
     files_updated: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
 
 
-_URL_CREDS_RE = re.compile(r"(https?://)[^/@\s]+@")
+_URL_CREDS_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s]+@")
 
 
 def _redact_stderr(text: str) -> str:
@@ -265,6 +392,7 @@ def open_statement_pr(
     title: str = DEFAULT_PR_TITLE,
     with_sweep: bool = True,
     with_guards: bool = False,
+    stack_ids: list[str] | None = None,
     with_docs: bool = True,
     mitnc_note: bool = False,
     mention_org: bool = False,
@@ -427,7 +555,7 @@ def open_statement_pr(
     if with_docs:
         dest_checks.update(["README.md", "CHANGELOG.md"])
     if with_guards:
-        gr_preview = install_guards(repo, dry_run=True, activate_githooks=False)
+        gr_preview = install_guards(repo, stack_ids=stack_ids, dry_run=True, activate_githooks=False)
         dest_checks.update(gr_preview.files_written)
 
     ignored_dests, ign_err = _find_gitignored_paths(repo, sorted(dest_checks))
@@ -445,6 +573,8 @@ def open_statement_pr(
     # when origin is missing, the base branch does not exist remotely, or the SHA differs.
     origin_url = _run(["git", "remote", "get-url", "origin"], cwd=repo)
     has_origin = origin_url.returncode == 0 and bool(origin_url.stdout.strip())
+    host_info = parse_git_host(origin_url.stdout.strip()) if has_origin else GitHostInfo(provider="none", label="No origin remote")
+    res.pr_host = host_info.label
     if not has_origin:
         if not dry_run:
             res.error = "Remote 'origin' is not configured; cannot verify base branch before publishing."
@@ -481,7 +611,7 @@ def open_statement_pr(
                 res.error = "Preview detected sweep warnings that would block publication; review warnings first."
                 return res
         if with_guards:
-            gr = install_guards(repo, dry_run=True, activate_githooks=False)
+            gr = install_guards(repo, stack_ids=stack_ids, dry_run=True, activate_githooks=False)
             res.files_updated.extend(gr.files_written)
             res.warnings.extend(gr.skipped_conflicts)
             if gr.skipped_conflicts:
@@ -499,10 +629,6 @@ def open_statement_pr(
             )
         return res
 
-    if shutil.which("gh") is None:
-        res.error = "GitHub CLI (`gh`) is not installed. Install `gh` and run `gh auth login` first."
-        return res
-
     chk = _run(["git", "checkout", "-b", branch], cwd=repo)
     if chk.returncode != 0:
         res.error = f"Cannot create branch {branch}: {_redact_stderr(chk.stderr)}"
@@ -517,7 +643,7 @@ def open_statement_pr(
             return res
 
     if with_guards:
-        gr = install_guards(repo, dry_run=False, activate_githooks=False)
+        gr = install_guards(repo, stack_ids=stack_ids, dry_run=False, activate_githooks=False)
         res.files_updated.extend(gr.files_written)
         res.warnings.extend(gr.skipped_conflicts)
         if gr.skipped_conflicts:
@@ -562,30 +688,259 @@ def open_statement_pr(
         res.error = f"git commit failed: {_redact_stderr(cmt.stderr)}"
         return res
 
+    # Push & open PR/MR via detected host CLI (GitHub gh, GitLab glab / native push options, Gitea tea)
+    # or fall back to pushing the branch and returning a manual pr_manual_url (never misreported as created).
+    if host_info.provider == "gitlab" and shutil.which("glab") is None:
+        one_line_desc = " ".join(rendered["pr_body"].splitlines()[:6]).strip()[:400]
+        push = _run(
+            [
+                "git", "push", "-u",
+                "-o", "merge_request.create",
+                "-o", f"merge_request.target={res.base_branch}",
+                "-o", f"merge_request.title={title}",
+                "-o", f"merge_request.description={one_line_desc}",
+                "origin", branch,
+            ],
+            cwd=repo,
+            timeout=120,
+        )
+        if push.returncode != 0:
+            push = _run(["git", "push", "-u", "origin", branch], cwd=repo, timeout=120)
+            if push.returncode != 0:
+                res.error = f"git push failed: {_redact_stderr(push.stderr)}"
+                return res
+        url_match = re.search(r"https?://\S+/merge_requests/\d+", push.stderr + "\n" + push.stdout)
+        if url_match:
+            res.pr_url = _sanitize_url(url_match.group(0))
+        else:
+            res.pr_manual_url = host_info.compare_url(res.base_branch, branch)
+            res.warnings.append("Branch pushed. Open the pre-filled GitLab MR URL to finalize.")
+        if post_comment:
+            res.warnings.append("Separate PR comments are only automated for GitHub (`gh`); post comment manually on GitLab.")
+        return res
+
     push = _run(["git", "push", "-u", "origin", branch], cwd=repo, timeout=120)
     if push.returncode != 0:
         res.error = f"git push failed: {_redact_stderr(push.stderr)}"
         return res
 
-    pr = _run(
-        [
+    if host_info.provider == "gitlab" and shutil.which("glab"):
+        glab_cmd = [
+            "glab", "mr", "create",
+            "--source-branch", branch,
+            "--target-branch", res.base_branch,
+            "--title", title,
+            "--description", rendered["pr_body"],
+            "--yes",
+        ]
+        if host_info.host_name and host_info.repo_path:
+            glab_cmd.extend(["--repo", f"{host_info.host_name}/{host_info.repo_path}"])
+        mr = _run(glab_cmd, cwd=repo, timeout=60)
+        if mr.returncode != 0:
+            res.pr_manual_url = host_info.compare_url(res.base_branch, branch)
+            res.warnings.append(f"glab mr create failed ({_redact_stderr(mr.stderr)}); branch pushed — use manual MR URL.")
+            return res
+        url_match = re.search(r"https?://\S+", mr.stdout)
+        res.pr_url = _sanitize_url(url_match.group(0)) if url_match else mr.stdout.strip()
+        if post_comment:
+            res.warnings.append("Separate PR comments are only automated for GitHub (`gh`); post comment manually on GitLab.")
+        return res
+
+    if host_info.provider == "gitea" and shutil.which("tea"):
+        tea_cmd = [
+            "tea", "pr", "create",
+            "--base", res.base_branch,
+            "--head", branch,
+            "--title", title,
+            "--description", rendered["pr_body"],
+        ]
+        if host_info.repo_path:
+            tea_cmd.extend(["--repo", host_info.repo_path])
+        pr = _run(tea_cmd, cwd=repo, timeout=60)
+        if pr.returncode != 0:
+            res.pr_manual_url = host_info.compare_url(res.base_branch, branch)
+            res.warnings.append(f"tea pr create failed ({_redact_stderr(pr.stderr)}); branch pushed — use manual PR URL.")
+            return res
+        url_match = re.search(r"https?://\S+", pr.stdout)
+        res.pr_url = _sanitize_url(url_match.group(0)) if url_match else pr.stdout.strip()
+        if post_comment:
+            res.warnings.append("Separate PR comments are only automated for GitHub (`gh`).")
+        return res
+
+    if (host_info.provider == "github" or host_info.is_local_path) and shutil.which("gh"):
+        gh_cmd = [
             "gh", "pr", "create",
             "--base", res.base_branch,
             "--head", branch,
             "--title", title,
             "--body", rendered["pr_body"],
-        ],
-        cwd=repo,
-        timeout=60,
-    )
-    if pr.returncode != 0:
-        res.error = f"gh pr create failed: {_redact_stderr(pr.stderr)}"
+        ]
+        if host_info.provider == "github" and host_info.host_name and host_info.repo_path:
+            gh_cmd.extend(["--repo", f"{host_info.host_name}/{host_info.repo_path}"])
+        pr = _run(gh_cmd, cwd=repo, timeout=60)
+        if pr.returncode != 0:
+            fallback = host_info.compare_url(res.base_branch, branch)
+            if fallback:
+                res.pr_manual_url = fallback
+                res.warnings.append(f"gh pr create failed ({_redact_stderr(pr.stderr)}); branch pushed — use manual PR URL.")
+                return res
+            res.error = f"gh pr create failed: {_redact_stderr(pr.stderr)}"
+            return res
+        res.pr_url = _sanitize_url(pr.stdout.strip())
+        if post_comment and res.pr_url:
+            c_cmd = ["gh", "pr", "comment", res.pr_url, "--body", rendered["pr_comment"]]
+            if host_info.provider == "github" and host_info.host_name and host_info.repo_path:
+                c_cmd.extend(["--repo", f"{host_info.host_name}/{host_info.repo_path}"])
+            c = _run(c_cmd, cwd=repo)
+            if c.returncode != 0:
+                res.warnings.append(f"PR created, but posting comment failed: {_redact_stderr(c.stderr)}")
         return res
-    res.pr_url = pr.stdout.strip()
 
-    if post_comment and res.pr_url:
-        c = _run(["gh", "pr", "comment", res.pr_url, "--body", rendered["pr_comment"]], cwd=repo)
-        if c.returncode != 0:
-            res.warnings.append(f"PR created, but posting comment failed: {_redact_stderr(c.stderr)}")
-
+    # Universal fallback for Bitbucket, Azure DevOps, generic Git hosts, or missing host CLI:
+    fallback = host_info.compare_url(res.base_branch, branch)
+    if fallback:
+        res.pr_manual_url = fallback
+        res.warnings.append(
+            f"Branch '{branch}' pushed to {host_info.label}. Open the manual URL to submit the PR/MR."
+        )
+    else:
+        res.warnings.append(
+            f"Branch '{branch}' pushed to origin. Create a pull/merge request targeting '{res.base_branch}' on your Git host."
+        )
+    if post_comment:
+        res.warnings.append("Separate PR comments are only automated for GitHub (`gh`).")
     return res
+
+
+def open_phased_prs(
+    repo: Path,
+    *,
+    preset: str = "declaude",
+    statement_file: Path | None = None,
+    base_branch: str | None = None,
+    with_sweep: bool = True,
+    with_guards: bool = True,
+    stack_ids: list[str] | None = None,
+    with_docs: bool = True,
+    mitnc_note: bool = False,
+    mention_org: bool = False,
+    post_comment: bool = False,
+    allow_dirty: bool = False,
+    dry_run: bool = True,
+    date_str: str | None = None,
+) -> list[StatementPRResult]:
+    """Open up to 2 independent PRs from base_branch: (1) Sweep & Statement, (2) Ban Guards.
+
+    Preflights all enabled phases before publishing either so a Phase 2 branch or guard conflict
+    never leaves Phase 1 half-published, and restores checkout to base_branch on completion.
+    """
+    repo = repo.resolve()
+    phases: list[dict[str, Any]] = []
+    if with_sweep or with_docs:
+        phases.append(
+            {
+                "branch": "chore/declaude-phase-1-sweep",
+                "title": "chore(declaude): remove Claude/Anthropic configs & add #DeClaude statement",
+                "with_sweep": with_sweep,
+                "with_guards": False,
+                "stack_ids": None,
+                "with_docs": with_docs,
+                "mitnc_note": mitnc_note,
+                "mention_org": mention_org,
+                "post_comment": post_comment,
+            }
+        )
+    if with_guards:
+        phases.append(
+            {
+                "branch": "chore/declaude-phase-2-guards",
+                "title": "chore(declaude): add Anthropic/Claude CI workflows, git hooks & stack guards",
+                "with_sweep": False,
+                "with_guards": True,
+                "stack_ids": stack_ids,
+                "with_docs": False,
+                "mitnc_note": False,
+                "mention_org": False,
+                "post_comment": False,
+            }
+        )
+    if not phases:
+        return [
+            StatementPRResult(
+                repo=repo,
+                dry_run=dry_run,
+                preset=preset,
+                branch=DEFAULT_BRANCH,
+                base_branch=base_branch,
+                error="No phased PR actions enabled (sweep, docs, and guards are all disabled).",
+            )
+        ]
+
+    # Pre-flight EVERY enabled phase cleanly before touching any branch or pushing.
+    preflight: list[StatementPRResult] = []
+    for cfg in phases:
+        pf = open_statement_pr(
+            repo,
+            preset=preset,
+            statement_file=statement_file,
+            branch=cfg["branch"],
+            base_branch=base_branch,
+            title=cfg["title"],
+            with_sweep=cfg["with_sweep"],
+            with_guards=cfg["with_guards"],
+            stack_ids=cfg["stack_ids"],
+            with_docs=cfg["with_docs"],
+            mitnc_note=cfg["mitnc_note"],
+            mention_org=cfg["mention_org"],
+            post_comment=cfg["post_comment"],
+            allow_dirty=allow_dirty,
+            dry_run=True,
+            date_str=date_str,
+        )
+        preflight.append(pf)
+    if dry_run or any(pf.error for pf in preflight):
+        return preflight
+
+    results: list[StatementPRResult] = []
+    resolved_base = preflight[0].base_branch or base_branch
+    for idx, cfg in enumerate(phases):
+        if idx > 0 and resolved_base:
+            back = _run(["git", "checkout", resolved_base], cwd=repo)
+            if back.returncode != 0:
+                results.append(
+                    StatementPRResult(
+                        repo=repo,
+                        dry_run=False,
+                        preset=preset,
+                        branch=cfg["branch"],
+                        base_branch=resolved_base,
+                        pr_title=cfg["title"],
+                        error=f"Phase {idx} succeeded, but could not return to {resolved_base}: {_redact_stderr(back.stderr)}",
+                    )
+                )
+                return results
+        res = open_statement_pr(
+            repo,
+            preset=preset,
+            statement_file=statement_file,
+            branch=cfg["branch"],
+            base_branch=resolved_base,
+            title=cfg["title"],
+            with_sweep=cfg["with_sweep"],
+            with_guards=cfg["with_guards"],
+            stack_ids=cfg["stack_ids"],
+            with_docs=cfg["with_docs"],
+            mitnc_note=cfg["mitnc_note"],
+            mention_org=cfg["mention_org"],
+            post_comment=cfg["post_comment"],
+            allow_dirty=False,
+            dry_run=False,
+            date_str=date_str,
+        )
+        results.append(res)
+        if res.error:
+            return results
+
+    if resolved_base:
+        _run(["git", "checkout", resolved_base], cwd=repo)
+    return results

@@ -11,8 +11,12 @@ from kill_claude.guards.registry import (
 )
 from kill_claude.history import HistoryRewriteResult, has_git_filter_repo, rewrite_git_history
 from kill_claude.pr import (
+    GitHostInfo,
     StatementPRResult,
+    detect_git_host,
+    open_phased_prs,
     open_statement_pr,
+    parse_git_host,
     render_statement,
     update_statement_docs,
 )
@@ -26,11 +30,12 @@ from kill_claude.scanner import (
 )
 from kill_claude.sweeper import SweepResult, sweep_machine, sweep_repo
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
     "ContentMatch",
+    "GitHostInfo",
     "GuardInstallResult",
     "HistoryHit",
     "HistoryRewriteResult",
@@ -39,10 +44,13 @@ __all__ = [
     "StatementPRResult",
     "SweepResult",
     "TOP_20_STACKS",
+    "detect_git_host",
     "detect_stacks",
     "has_git_filter_repo",
     "install_guards",
+    "open_phased_prs",
     "open_statement_pr",
+    "parse_git_host",
     "render_statement",
     "rewrite_git_history",
     "scan_git_history",

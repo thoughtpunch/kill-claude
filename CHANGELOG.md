@@ -4,6 +4,19 @@ All notable changes to `kill-claude` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- **Simple 3-Step Wizard TUI (`tui.py`):** Replaced the 6-tab cockpit with a calm 3-step wizard:
+  1. **Welcome & Mode:** README link (`Open README`), live location/host detection, and 4 explicit modes — **Repo Sweep + PR**, **Repo Sweep (Local)**, **Machine Sweep (`~`)**, and **Global Sweep** (recursive directory + local machine, defaulting to local changes only).
+  2. **Preview & Plan:** Safe defaults (Git history rewrite OFF by default, auto-detected stacks only, clean repos selected while dirty repos are skipped), collapsible file/finding inspection, and a dedicated **`Dry Run`** button simulating every selected file/guard/PR change with zero writes before **`Apply This Plan...`**.
+  3. **Live Progress & Done:** Clean execution log with backup paths, created PR/MR URLs, manual compare URLs when a host CLI isn't installed, and `Open PR in Browser`.
+- **Multi-Host Git PR/MR & 2-Phase PR Support (`pr.py`, `cli.py`):** Auto-detects GitHub (`gh`), GitLab (`glab` or native `git push -o merge_request.create` with description), Codeberg/Gitea/Forgejo (`tea`), Bitbucket, Azure DevOps (including SSH `v3` normalization), and generic Git hosts (pre-filled compare/PR URL fallback via `pr_manual_url`). Supports **One mega-PR** or **2 independent phased PRs** (`--phased`: Phase 1 Sweep & Statement, Phase 2 Ban Guards) with full preflight before publishing either.
+
+### Fixed
+- **Checkbox & SelectionList clarity:** Eliminated Textual's dim ghost `X` on unchecked boxes so only selected items show a bright green check.
+- **Safety hardening (Codex audit):** Fail-closed `git status` checks, live pre-apply cleanliness re-verification across Repo and Global sweeps, history rewrite ordered before working-tree mutations and blocked from combining with normal PRs, explicit `--repo` targeting for host CLIs, op-ID-gated worker logging, and PyPI CDN retry in `publish.yml`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added
