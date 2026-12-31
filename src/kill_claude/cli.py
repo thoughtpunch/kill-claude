@@ -330,3 +330,20 @@ def tui(path: Path) -> None:
     from kill_claude.tui import run_tui
 
     run_tui(path)
+
+
+def cli_entry() -> None:
+    """Process entrypoint with clean Ctrl+C / SIGINT shutdown (no tracebacks)."""
+    try:
+        main(standalone_mode=False)
+    except click.exceptions.Abort:
+        click.echo("Interrupted.", err=True)
+        sys.exit(130)
+    except click.ClickException as exc:
+        exc.show()
+        sys.exit(exc.exit_code)
+    except click.exceptions.Exit as exc:
+        sys.exit(exc.exit_code)
+    except KeyboardInterrupt:
+        click.echo("Interrupted.", err=True)
+        sys.exit(130)

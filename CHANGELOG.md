@@ -4,6 +4,14 @@ All notable changes to `kill-claude` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- **Guided Remediation Workbench TUI (`tui.py`):** Redesigned into a calm, keyboard-first operating console (`tokyo-night` palette) with a persistent context bar (`REPO`/`WORKSPACE`/`FOLDER`/`MACHINE`, branch, dirty count, `[p] Target`), compact 6-view navigation (`1 Scan`, `2 Sweep`, `3 Guards`, `4 PR`, `5 History`, `6 Machine (~)`), searchable/filterable Findings `DataTable` (zero 25-hit truncation), responsive right-hand Inspector pane (`>=110` cols), collapsible Activity Log drawer (`l`), persistent status & backup recovery bar, Help modal (`?`), and universal Command Palette (`Ctrl+P`).
+- **Tiered Confirmation Modals (`ConfirmModal`):** Eliminated all dry-run/arming checkboxes. Checkboxes only pick *what* to include; every write runs a fresh preview first, freezes options & captures an immutable target path, and prompts via `ModalScreen[bool]` (default focus on `Cancel`, `Esc` always dismisses). Destructive operations require exact typed confirmation (`REWRITE <repo>` for Git history, `DELETE MACHINE` for local machine cleanup).
+- **Searchable Repository Picker (`TargetPickerModal`):** Launching inside multi-repo parent directories (such as `~/sites`) enters `WORKSPACE` mode, discovers Git repositories asynchronously, and requires selecting a specific repository before running any mutation.
+- **Cooperative Cancellation & Clean `Ctrl+C` Exit (`scanner.py`, `guards/registry.py`, `cli.py`, `tui.py`):** Threaded optional `cancel_event: threading.Event` through `scan_repo`, `scan_git_history`, `scan_machine`, `detect_stacks`, and context/repo discovery with bounded `subprocess.Popen` termination. Pressing `q`, `Ctrl+C`, or `Ctrl+Q` cancels in-flight read-only scans cleanly (zero `atexit` `ThreadPoolExecutor` hangs or tracebacks, clean exit code `130`), while protecting active write mutations from accidental interruption.
+
 ## [0.3.1] - 2026-12-31
 
 ### Fixed

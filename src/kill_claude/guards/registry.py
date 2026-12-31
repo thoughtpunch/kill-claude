@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from shlex import quote
@@ -488,11 +489,13 @@ def _detect_stack_root(root: Path) -> list[str]:
     return detected
 
 
-def detect_stacks(root: Path) -> list[str]:
+def detect_stacks(root: Path, *, cancel_event: threading.Event | None = None) -> list[str]:
     """Discover stack markers across a monorepo, excluding generated/vendor trees."""
     root = root.resolve()
     found: set[str] = set()
     for path, dirs, _files in os.walk(root):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Stack detection cancelled")
         parent = Path(path)
         if parent != root and (parent / ".git").exists():
             dirs[:] = []

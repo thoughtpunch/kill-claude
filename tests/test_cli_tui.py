@@ -47,41 +47,201 @@ def test_cli_scan_sweep_guard_and_stacks(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_textual_tui_mounts_and_scans(tmp_path: Path) -> None:
-    from textual.widgets import RichLog
+async def test_textual_tui_workbench_modals_and_responsive_layout(tmp_path: Path) -> None:
+    from textual.widgets import DataTable, Input, RichLog
 
     (tmp_path / "CLAUDE.md").write_text("# Detect me\n")
-    # Verify instant non-blocking mount + clickability at BOTH 80x24 and 100x35 terminal sizes
-    for size in ((80, 24), (100, 35)):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n')
+
+    # Verify responsive layout at BOTH 80x24 (single column) and 120x40 (split inspector)
+    for size, expect_inspector_hidden in (((80, 24), True), ((120, 40), False)):
         app = KillClaudeApp(tmp_path)
         async with app.run_test(size=size) as pilot:
             await pilot.pause()
             await app.workers.wait_for_complete()
             await pilot.pause()
-            log = app.query_one("#log", RichLog)
-            assert app.query_one("#stack-list") is not None
-            assert log.region.height >= 6
-            assert log.region.y + log.region.height <= size[1]
-            assert len(log.lines) >= 2
 
-            await pilot.click("#btn-scan-repo")
+            inspector = app.query_one("#inspector-pane")
+            assert inspector.has_class("hidden") is expect_inspector_hidden
+
+            ft = app.query_one("#findings-table", DataTable)
+            assert ft.row_count >= 1
+            assert ft.region.height >= 4
+
+            # Live filter narrows findings and clears cleanly
+            flt = app.query_one("#scan-filter", Input)
+            flt.value = "CLAUDE.md"
+            await pilot.pause()
+            assert ft.row_count == 1
+            flt.value = ""
+            await pilot.pause()
+            assert ft.row_count >= 1
+
+            # Toggle collapsible log drawer with 'l'
+            drawer = app.query_one("#log-drawer")
+            assert not drawer.has_class("open")
+            await pilot.press("l")
+            await pilot.pause()
+            assert drawer.has_class("open")
+            assert len(app.query_one("#log", RichLog).lines) >= 1
+            await pilot.press("l")
+            await pilot.pause()
+            assert not drawer.has_class("open")
+
+            # Sweep preview -> Apply opens ConfirmModal; default focus is Cancel; Esc does NOT write
+            await pilot.click("#nav-sweep")
+            await pilot.pause()
+            await pilot.click("#btn-sweep-apply")
             await app.workers.wait_for_complete()
             await pilot.pause()
-            assert len(log.lines) >= 2
+            assert len(app.screen_stack) == 2
+            assert app.screen.focused is not None
+            assert app.screen.focused.id == "btn-modal-cancel"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+            assert (tmp_path / "CLAUDE.md").exists()
 
-            for tab_id, btn_id in (
-                ("sweep", "#btn-run-sweep"),
-                ("history", "#btn-run-history"),
-                ("guards", "#btn-install-guards"),
-                ("statement-pr", "#btn-open-pr"),
-            ):
-                before = len(log.lines)
-                await pilot.click(f"#--content-tab-{tab_id}")
-                await pilot.pause()
-                await pilot.click(btn_id)
-                await app.workers.wait_for_complete()
-                await pilot.pause()
-                assert len(log.lines) > before, f"Clicking {btn_id} on tab {tab_id} failed at {size}"
+    # Now confirm Sweep via modal and confirm Guards via modal
+    app = KillClaudeApp(tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        await pilot.click("#nav-sweep")
+        await pilot.pause()
+        await pilot.click("#btn-sweep-apply")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert len(app.screen_stack) == 2
+        await pilot.click("#btn-modal-confirm")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert not (tmp_path / "CLAUDE.md").exists()
+        assert (tmp_path / "AGENTS.md").exists()
+
+        # Guards preview -> modal confirm writes universal + python guards
+        await pilot.click("#nav-guards")
+        await pilot.pause()
+        await pilot.click("#btn-guards-apply")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert len(app.screen_stack) == 2
+        await pilot.click("#btn-modal-confirm")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert (tmp_path / ".github" / "workflows" / "block-anthropic.yml").exists()
+
+
+@pytest.mark.asyncio
+async def test_textual_tui_typed_confirmation_workspace_picker_and_clean_exit(tmp_path: Path) -> None:
+    import subprocess
+
+    from textual.widgets import Button, Input
+
+    from kill_claude.history import has_git_filter_repo
+
+    # Create a multi-repo workspace (2 child git repos)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    for name in ("alpha", "beta"):
+        repo = ws / name
+        repo.mkdir()
+        subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+        (repo / "CLAUDE.md").write_text("# Old\n")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+
+    app = KillClaudeApp(ws)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.repo_ctx.is_workspace is True
+
+        # Attempting to mutate in Workspace mode opens TargetPickerModal instead of writing
+        await pilot.click("#nav-sweep")
+        await pilot.pause()
+        await pilot.click("#btn-sweep-apply")
+        await pilot.pause()
+        assert len(app.screen_stack) == 2
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        picker_input = app.screen.query_one("#picker-input", Input)
+        picker_input.value = str(ws / "alpha")
+        await pilot.click("#btn-picker-select")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.target_dir == (ws / "alpha").resolve()
+        assert app.repo_ctx.is_git_repo is True
+
+        # History rewrite requires exact typed confirmation phrase ("REWRITE alpha")
+        # and must fit cleanly inside compact 80x24 terminals without clipping controls.
+        if has_git_filter_repo():
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause()
+            await pilot.click("#nav-history")
+            await pilot.pause()
+            await pilot.click("#btn-hist-apply")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert len(app.screen_stack) == 2
+            confirm_btn = app.screen.query_one("#btn-modal-confirm", Button)
+            cancel_btn = app.screen.query_one("#btn-modal-cancel", Button)
+            phrase_input = app.screen.query_one("#confirm-phrase-input", Input)
+            # Assert phrase input and buttons fit inside 80x24 viewport!
+            assert phrase_input.region.y + phrase_input.region.height <= 24
+            assert confirm_btn.region.y + confirm_btn.region.height <= 24
+            assert cancel_btn.region.y + cancel_btn.region.height <= 24
+            assert confirm_btn.disabled is True
+            phrase_input.value = "wrong"
+            await pilot.pause()
+            assert confirm_btn.disabled is True
+            phrase_input.value = "REWRITE alpha"
+            await pilot.pause()
+            assert confirm_btn.disabled is False
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+
+        # Mutating lock prevents accidental quit via Ctrl+C AND Ctrl+Q
+        app.mutating = True
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert app.is_running is True
+        await pilot.press("ctrl+q")
+        await pilot.pause()
+        assert app.is_running is True
+        app.mutating = False
+
+        # Clean quit via Ctrl+C exits with zero hang
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+
+
+def test_cooperative_cancellation_aborts_scan_and_stack_detection(tmp_path: Path) -> None:
+    import threading
+
+    from kill_claude.guards.registry import detect_stacks
+    from kill_claude.scanner import ScanCancelledError, scan_machine, scan_repo
+
+    (tmp_path / "CLAUDE.md").write_text("# Old\n")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n')
+
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(ScanCancelledError):
+        scan_repo(tmp_path, include_history=True, cancel_event=ev)
+    with pytest.raises(ScanCancelledError):
+        scan_machine(home_override=tmp_path, cancel_event=ev)
+    with pytest.raises(InterruptedError):
+        detect_stacks(tmp_path, cancel_event=ev)
 
 
 def test_global_target(tmp_path: Path, monkeypatch) -> None:

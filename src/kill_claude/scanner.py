@@ -7,8 +7,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from kill_claude.guards import TOP_20_STACKS, generate_universal_guards
 from kill_claude.patterns import (
@@ -20,6 +22,65 @@ from kill_claude.patterns import (
     MACHINE_TRACE_PATHS,
     PRUNE_DIRS,
 )
+
+
+class ScanCancelledError(Exception):
+    """Raised when a read-only scan is cancelled cooperatively."""
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScanCancelledError("Scan cancelled")
+
+
+def _run_cancellable(
+    cmd: list[str],
+    *,
+    cancel_event: threading.Event | None = None,
+    text: bool = False,
+    errors: str | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    if cancel_event is None:
+        kwargs: dict[str, Any] = {"capture_output": True, "check": False}
+        if text:
+            kwargs["text"] = True
+            if errors is not None:
+                kwargs["errors"] = errors
+        return subprocess.run(cmd, **kwargs)
+
+    _check_cancelled(cancel_event)
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if text:
+        popen_kwargs["text"] = True
+        if errors is not None:
+            popen_kwargs["errors"] = errors
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        while True:
+            _check_cancelled(cancel_event)
+            try:
+                stdout, stderr = proc.communicate(timeout=0.05)
+                return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=0.5)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise
 
 
 @dataclass
@@ -130,8 +191,10 @@ def scan_repo(
     *,
     include_history: bool = True,
     max_file_bytes: int = 512_000,
+    cancel_event: threading.Event | None = None,
 ) -> ScanReport:
     """Scan a repository directory (read-only) for Claude/Anthropic traces."""
+    _check_cancelled(cancel_event)
     root = root.resolve()
     report = ScanReport(root=root)
     generated = {name: content for name, (content, _) in generate_universal_guards().items()}
@@ -142,9 +205,10 @@ def scan_repo(
         return report
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda exc: report.errors.append(str(exc))):
+        _check_cancelled(cancel_event)
         p = Path(dirpath)
         if include_history and (p / ".git").exists():
-            hits = scan_git_history(p, errors=report.errors)
+            hits = scan_git_history(p, errors=report.errors, cancel_event=cancel_event)
             for hit in hits:
                 if p != root:
                     hit.detail = f"{p.relative_to(root)}: {hit.detail}"
@@ -162,6 +226,7 @@ def scan_repo(
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
+            _check_cancelled(cancel_event)
             fpath = p / fname
             rel = str(fpath.relative_to(root))
             fl = fname.lower()
@@ -217,15 +282,24 @@ def scan_repo(
     return report
 
 
-def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list[str] | None = None) -> list[HistoryHit]:
+def scan_git_history(
+    root: Path,
+    max_commits: int | None = None,
+    *,
+    errors: list[str] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[HistoryHit]:
     """Inspect git history for Claude commit trailers and historical banned paths."""
+    _check_cancelled(cancel_event)
     hits: list[HistoryHit] = []
     if not (root / ".git").exists():
         return hits
 
-    refs = subprocess.run(
+    refs = _run_cancellable(
         ["git", "-C", str(root), "for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads/claude/"],
-        capture_output=True, text=True, errors="replace", check=False,
+        cancel_event=cancel_event,
+        text=True,
+        errors="replace",
     )
     if refs.returncode and errors is not None:
         errors.append("Unable to inspect branch names")
@@ -234,15 +308,15 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
         hits.append(HistoryHit(commit=sha[:10], kind="branch", detail=branch))
 
     # 1. Commit messages mentioning Claude co-authorship / generation
-    proc = subprocess.run(
+    proc = _run_cancellable(
         ["git", "-C", str(root), "log", "--all", *([f"-n{max_commits}"] if max_commits is not None else []), "--format=%H%x1f%an%x1f%cn%x1f%B%x1e"],
-        capture_output=True,
+        cancel_event=cancel_event,
         text=True,
         errors="replace",
-        check=False,
     )
     if proc.returncode == 0:
         for record in proc.stdout.split("\x1e"):
+            _check_cancelled(cancel_event)
             record = record.strip()
             if not record or "\x1f" not in record:
                 continue
@@ -262,11 +336,11 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
     # Git performs the diff search locally. Return only commit identifiers.
     # 1a. Unconditional API key check across ALL paths (generated guard files only hold regexes, never real keys).
     seen_content_oids: set[str] = set()
-    key_content = subprocess.run(
+    key_content = _run_cancellable(
         ["git", "-C", str(root), "log", "--all", "--format=%H", "--no-ext-diff",
          "--no-textconv", "--diff-filter=AM", "-G",
          r"sk-ant-(api|admin|oat)[A-Za-z0-9_-]{10,}"],
-        capture_output=True, check=False,
+        cancel_event=cancel_event,
     )
     if key_content.returncode and errors is not None:
         errors.append("Unable to inspect historical credentials")
@@ -277,13 +351,13 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
                                    detail="Review historical credential, workflow or endpoint reference"))
 
     # 1b. Non-key workflow/endpoint/env references (exclude only exact managed guard paths, not arbitrary .githooks/*).
-    content = subprocess.run(
+    content = _run_cancellable(
         ["git", "-C", str(root), "log", "--all", "--format=%H", "--no-ext-diff",
          "--no-textconv", "--diff-filter=AM", "-G",
          r"(^|[^[:alnum:]_])(ANTHROPIC|CLAUDE)_[A-Z0-9_]+|anthropics/claude-code-(base-)?action|api\.anthropic\.com",
          "--", ":!.kill-claude/*", ":!.githooks/pre-commit", ":!.githooks/commit-msg",
          ":!.github/workflows/block-anthropic.yml", ":!.gitlab/ci/block-anthropic.yml"],
-        capture_output=True, check=False,
+        cancel_event=cancel_event,
     )
     if content.returncode and errors is not None:
         errors.append("Unable to inspect historical content")
@@ -294,7 +368,7 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
                                    detail="Review historical credential, workflow or endpoint reference"))
 
     # 2. Historical paths matching CLAUDE.md / .claude / .claude-plugin
-    proc_p = subprocess.run(
+    proc_p = _run_cancellable(
         [
             "git", "-C", str(root), "log", "--all", "--diff-filter=A", "--no-renames",
             "--name-only", "-z", "--format=%x00%H", "--",
@@ -302,8 +376,7 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
             ":(icase,glob)**/.claudeignore", ":(icase,glob)**/.claude/**",
             ":(icase,glob)**/.claude-plugin/**",
         ],
-        capture_output=True,
-        check=False,
+        cancel_event=cancel_event,
     )
     if proc_p.returncode == 0:
         # With -z and a leading NUL in the format, only commits have a double delimiter.
@@ -318,11 +391,17 @@ def scan_git_history(root: Path, max_commits: int | None = None, *, errors: list
     return hits
 
 
-def scan_machine(home_override: Path | None = None) -> list[str]:
+def scan_machine(
+    home_override: Path | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> list[str]:
     """Scan local machine paths for Claude/Anthropic state and desktop apps."""
+    _check_cancelled(cancel_event)
     home = (home_override or Path.home()).resolve()
     found: list[str] = []
     for raw in MACHINE_TRACE_PATHS:
+        _check_cancelled(cancel_event)
         if raw.startswith("~/"):
             candidate = home / raw[2:]
         else:
@@ -332,22 +411,32 @@ def scan_machine(home_override: Path | None = None) -> list[str]:
             candidate = Path(raw)
         if candidate.exists() or candidate.is_symlink():
             found.append(str(candidate))
-    return found + review_only_machine_paths(home, include_keychain=home_override is None)
+    return found + review_only_machine_paths(
+        home,
+        include_keychain=home_override is None,
+        cancel_event=cancel_event,
+    )
 
 
-def review_only_machine_paths(home: Path, *, include_keychain: bool = False) -> list[str]:
+def review_only_machine_paths(
+    home: Path,
+    *,
+    include_keychain: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> list[str]:
     """Surface possible alternate profiles and OS credential entries without authorizing removal."""
+    _check_cancelled(cancel_event)
     found = []
     for pattern in (".claude-*", ".vscode/extensions/anthropic.claude-code-*"):
+        _check_cancelled(cancel_event)
         for path in sorted(home.glob(pattern)):
             if str(path) not in found:
                 found.append(str(path))
     if include_keychain and sys.platform == "darwin" and shutil.which("security"):
         # Metadata-only existence check (never pass -w to print secrets).
-        proc = subprocess.run(
+        proc = _run_cancellable(
             ["security", "find-generic-password", "-s", "Claude Code-credentials"],
-            capture_output=True,
-            check=False,
+            cancel_event=cancel_event,
         )
         if proc.returncode == 0:
             found.append("keychain:Claude Code-credentials")
