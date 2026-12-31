@@ -58,6 +58,7 @@ from kill_claude.scanner import (
     scan_repo,
 )
 from kill_claude.sweeper import sweep_machine, sweep_repo
+from kill_claude.verify import verify_repo
 
 README_URL = "https://github.com/thoughtpunch/kill-claude#readme"
 
@@ -2015,6 +2016,21 @@ class KillClaudeApp(App[None]):
                         op_id,
                         f"  [bold green]✓ Installed guards:[/bold green] {len(gr.files_written)} file(s), {len(gr.skipped_conflicts)} conflict(s)",
                     )
+                vres = verify_repo(target)
+                if vres.ok:
+                    self.call_from_thread(
+                        self._append_run_line,
+                        op_id,
+                        f"  [bold green]✓ Verified artifacts:[/bold green] {len(vres.passed)}/{len(vres.checked)} valid (0 errors, {len(vres.warnings)} warning(s))",
+                    )
+                else:
+                    self.call_from_thread(
+                        self._append_run_line,
+                        op_id,
+                        f"  [bold red]! Verification found {len(vres.errors)} error(s):[/bold red]",
+                    )
+                    for err in vres.errors[:10]:
+                        self.call_from_thread(self._append_run_line, op_id, f"    [red]• {escape(err)}[/red]")
 
             elif mode == "machine":
                 msw = sweep_machine(dry_run=False, include_apps=plan["include_apps"])

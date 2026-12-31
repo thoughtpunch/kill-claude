@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kill-claude"
-version = "0.5.1"
+version = "0.6.0"
 description = "Migrate Claude/Anthropic configs to vendor-neutral AGENTS.md/.agents/.codex, scrub git history safely, and enforce CI/hook bans across the top 20 languages and frameworks."
 readme = "README.md"
 license = { text = "MIT" }
@@ -36,6 +36,7 @@ dependencies = [
 dev = [
   "pytest>=8.3.0",
   "pytest-asyncio>=0.24.0",
+  "pytest-cov>=6.0.0",
   "ruff>=0.8.0",
 ]
 

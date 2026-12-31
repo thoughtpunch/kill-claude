@@ -14,8 +14,10 @@ from kill_claude import __version__
 from kill_claude.guards.registry import TOP_20_STACKS, detect_stacks, install_guards
 from kill_claude.history import rewrite_git_history
 from kill_claude.pr import DEFAULT_BRANCH, DEFAULT_PR_TITLE, open_phased_prs, open_statement_pr
+from kill_claude.restore import restore_backup
 from kill_claude.scanner import scan_machine, scan_repo
 from kill_claude.sweeper import sweep_machine, sweep_repo
+from kill_claude.verify import verify_repo
 
 console = Console()
 
@@ -359,6 +361,61 @@ def pr(
         console.print("\n[bold]--- PR Body Preview ---[/bold]")
         console.print(res.pr_body)
         console.print("[dim]Dry-run complete. Re-run with --apply to commit, push, and open the PR.[/dim]")
+
+
+@main.command()
+@click.argument("path", type=click.Path(exists=True, file_okay=False, path_type=Path), default=Path("."))
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON.")
+def verify(path: Path, as_json: bool) -> None:
+    """Validate migrated AGENTS.md, skills, Codex TOML, MCP JSON, hooks, and CI configs."""
+    res = verify_repo(path)
+    if as_json:
+        payload = {
+            "root": str(res.root),
+            "ok": res.ok,
+            "checked": res.checked,
+            "passed": res.passed,
+            "warnings": res.warnings,
+            "errors": res.errors,
+        }
+        click.echo(json.dumps(payload, indent=2))
+        sys.exit(0 if res.ok else 1)
+
+    console.print(
+        f"[bold cyan]Verify:[/bold cyan] {res.root}  "
+        f"(checked={len(res.checked)}, passed={len(res.passed)}, "
+        f"warnings={len(res.warnings)}, errors={len(res.errors)})"
+    )
+    for item in res.passed:
+        console.print(f"  [green]OK  [/green] {item}")
+    for w in res.warnings:
+        console.print(f"  [yellow]WARN[/yellow] {w}")
+    for e in res.errors:
+        console.print(f"  [bold red]ERR [/bold red] {e}")
+    sys.exit(0 if res.ok else 1)
+
+
+@main.command()
+@click.argument("backup", type=click.Path(exists=True, path_type=Path))
+@click.argument("target", type=click.Path(exists=True, file_okay=False, path_type=Path), required=False, default=None)
+@click.option("--apply", is_flag=True, help="Execute restore (default is dry-run preview).")
+@click.option("--force", is_flag=True, help="Allow mirror restore on a dirty Git working tree.")
+def restore(backup: Path, target: Path | None, apply: bool, force: bool) -> None:
+    """Undo a sweep or history rewrite by restoring a repo/machine backup tarball or Git mirror."""
+    res = restore_backup(backup, target, dry_run=not apply, force=force)
+    if res.error:
+        console.print(f"[bold red]ERROR:[/bold red] {res.error}")
+        sys.exit(1)
+    mode = "DRY-RUN" if res.dry_run else "RESTORED"
+    console.print(f"[bold cyan]Restore ({mode}, {res.kind}):[/bold cyan] {res.backup} -> {res.target}")
+    for item in res.restored[:30]:
+        console.print(f"  [green]{'WOULD RESTORE' if res.dry_run else 'RESTORED'}[/green] {item}")
+    if len(res.restored) > 30:
+        console.print(f"  [dim]... and {len(res.restored) - 30} more item(s)[/dim]")
+    for w in res.warnings:
+        console.print(f"  [yellow]WARN[/yellow] {w}")
+    if res.dry_run:
+        console.print("[dim]Dry-run complete. Re-run with --apply to restore.[/dim]")
 
 
 @main.command()

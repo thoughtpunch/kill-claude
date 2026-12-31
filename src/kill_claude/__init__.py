@@ -20,6 +20,7 @@ from kill_claude.pr import (
     render_statement,
     update_statement_docs,
 )
+from kill_claude.restore import RestoreResult, restore_backup
 from kill_claude.scanner import (
     ContentMatch,
     HistoryHit,
@@ -29,8 +30,9 @@ from kill_claude.scanner import (
     scan_repo,
 )
 from kill_claude.sweeper import SweepResult, sweep_machine, sweep_repo
+from kill_claude.verify import VerifyResult, verify_repo
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
@@ -39,11 +41,13 @@ __all__ = [
     "GuardInstallResult",
     "HistoryHit",
     "HistoryRewriteResult",
+    "RestoreResult",
     "ScanReport",
     "StackGuard",
     "StatementPRResult",
     "SweepResult",
     "TOP_20_STACKS",
+    "VerifyResult",
     "detect_git_host",
     "detect_stacks",
     "has_git_filter_repo",
@@ -52,6 +56,7 @@ __all__ = [
     "open_statement_pr",
     "parse_git_host",
     "render_statement",
+    "restore_backup",
     "rewrite_git_history",
     "scan_git_history",
     "scan_machine",
@@ -59,4 +64,5 @@ __all__ = [
     "sweep_machine",
     "sweep_repo",
     "update_statement_docs",
+    "verify_repo",
 ]

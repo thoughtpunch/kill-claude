@@ -4,6 +4,13 @@ All notable changes to `kill-claude` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-31
+
+### Added
+- **Post-migration verifier (`kill-claude verify [path]`, `verify_repo`):** Validates migrated `AGENTS.md` (UTF-8, non-empty, no dangling Claude symlinks), `.agents/skills/*/SKILL.md` (strict YAML frontmatter `name`/`description` & body), `.codex/config.toml` (`tomllib` + MCP server schema), `.agents/mcp_config.json`, `plugin.json`, `.githooks/*` & `.kill-claude/*.sh` (`sh -n` + executable bit), `.kill-claude/*.toml`/`.json`, and CI YAML configs. Also runs automatically at the end of Step 3 local repo sweeps in the TUI.
+- **One-command safe undo (`kill-claude restore <backup> [target]`, `restore_backup`):** Restores repository backup tarballs, machine backup tarballs (`~/backups/kill-claude/`), and bare Git mirror backups (`*.git`) with dry-run preview by default and `--apply` / `--force`. Hardened against TarSlip, root overwrite, symlink-ancestor escapes, hardlink attacks, external hardlink truncation (atomic `O_CREAT|O_EXCL` temp write + `fchmod` + `os.replace`), and mirror branch pruning.
+- **Full E2E test coverage & CI coverage gate (`>=80%`):** Added full real-repo + CLI + Textual click-through TUI E2E workflows (`tests/test_e2e_workflows.py`, `tests/test_verify_restore.py`) and enforced `--cov=kill_claude --cov-fail-under=80` in CI and release workflows.
+
 ## [0.5.1] - 2026-12-31
 
 ### Fixed

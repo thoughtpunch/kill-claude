@@ -36,7 +36,7 @@ jobs:
       - name: Lint and run full test suite
         run: |
           uv run ruff check src tests
-          uv run pytest -v
+          uv run pytest -v --cov=kill_claude --cov-fail-under=80
 
       - name: Build wheel and sdist
         run: uv build

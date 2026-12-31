@@ -40,8 +40,8 @@ jobs:
       - name: Lint
         run: uv run ruff check src tests
 
-      - name: Test
-        run: uv run pytest -v
+      - name: Test with coverage gate
+        run: uv run pytest -v --cov=kill_claude --cov-report=term-missing --cov-fail-under=80
 
   package:
     name: Build & Verify Wheel/Sdist
