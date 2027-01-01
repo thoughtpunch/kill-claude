@@ -12,7 +12,6 @@ from rich.table import Table
 
 from kill_claude import __version__
 from kill_claude.guards.registry import TOP_20_STACKS, detect_stacks, install_guards
-from kill_claude.history import rewrite_git_history
 from kill_claude.pr import DEFAULT_BRANCH, DEFAULT_PR_TITLE, open_phased_prs, open_statement_pr
 from kill_claude.restore import restore_backup
 from kill_claude.scanner import scan_machine, scan_repo
@@ -139,65 +138,6 @@ def sweep(
         console.print("[dim]Dry-run complete. Re-run with --apply to execute.[/dim]")
     if has_warnings:
         sys.exit(2)
-
-
-@main.command()
-@click.argument("path", type=click.Path(exists=True, file_okay=False, path_type=Path), default=Path("."))
-@click.option("--apply", is_flag=True, help="Execute history rewrite (creates mirror backup first; never auto-force-pushes).")
-@click.option("--keep-paths", is_flag=True, help="Do not purge historical CLAUDE.md/.claude paths.")
-@click.option("--keep-trailers", is_flag=True, help="Do not strip Co-Authored-By: Claude commit trailers.")
-@click.option("--rewrite-authors", is_flag=True, help="Rewrite claude[bot] / @anthropic.com commit authors via --mailmap.")
-@click.option("--author-name", default=None, help="Replacement author name for --rewrite-authors (defaults to git user.name).")
-@click.option("--author-email", default=None, help="Replacement author email for --rewrite-authors (defaults to git user.email).")
-@click.option("--prune-claude-branches", is_flag=True, help="Delete local claude/* branches after mirror backup and print remote delete hints.")
-@click.option("--include-mcp-workflows", is_flag=True, help="Also purge .mcp.json and .github/workflows/claude*.yml from history.")
-@click.option("--backup-dir", type=click.Path(path_type=Path), default=None, help="Directory for mandatory git mirror backup.")
-def history(
-    path: Path,
-    apply: bool,
-    keep_paths: bool,
-    keep_trailers: bool,
-    rewrite_authors: bool,
-    author_name: str | None,
-    author_email: str | None,
-    prune_claude_branches: bool,
-    include_mcp_workflows: bool,
-    backup_dir: Path | None,
-) -> None:
-    """Rewrite git history via git-filter-repo to purge Claude files and commit trailers."""
-    res = rewrite_git_history(
-        path,
-        dry_run=not apply,
-        backup_root=backup_dir,
-        strip_paths=not keep_paths,
-        strip_trailers=not keep_trailers,
-        rewrite_authors=rewrite_authors,
-        author_name=author_name,
-        author_email=author_email,
-        prune_claude_branches=prune_claude_branches,
-        include_mcp_workflows=include_mcp_workflows,
-    )
-    if res.error:
-        console.print(f"[bold red]ERROR:[/bold red] {res.error}")
-        sys.exit(1)
-    if res.dry_run:
-        console.print(f"[yellow]DRY-RUN:[/yellow] Found {res.hits_before} historical hit(s) in {res.repo}.")
-        if res.pruned_branches:
-            console.print(f"  Would prune local branches: {', '.join(res.pruned_branches)}")
-        console.print("[dim]Re-run with --apply to create a mirror backup and run git-filter-repo.[/dim]")
-        return
-
-    console.print(f"[bold green]History findings:[/bold green] {res.hits_before} -> {res.hits_after} hit(s)")
-    console.print(f"  Mirror backup: {res.backup_mirror}")
-    if res.pruned_branches:
-        console.print(f"  Pruned local branches: {', '.join(res.pruned_branches)}")
-    remaining = scan_repo(path, include_history=False)
-    if remaining.errors or not remaining.is_clean or res.hits_after:
-        click.echo(f"Review required: {remaining.total_findings} working-tree findings, "
-                   f"{len(remaining.errors)} scan errors, {res.hits_after} historical findings.")
-        sys.exit(2)
-    if res.force_push_hint:
-        console.print(f"  Force-push when verified:\n    [bold]{res.force_push_hint}[/bold]")
 
 
 @main.command()

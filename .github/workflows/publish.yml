@@ -27,9 +27,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install git-filter-repo
-        run: sudo apt-get update && sudo apt-get install -y git-filter-repo
-
       - name: Sync dev dependencies
         run: uv sync --extra dev
 

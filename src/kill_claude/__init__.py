@@ -9,7 +9,6 @@ from kill_claude.guards.registry import (
     detect_stacks,
     install_guards,
 )
-from kill_claude.history import HistoryRewriteResult, has_git_filter_repo, rewrite_git_history
 from kill_claude.pr import (
     GitHostInfo,
     StatementPRResult,
@@ -40,7 +39,6 @@ __all__ = [
     "GitHostInfo",
     "GuardInstallResult",
     "HistoryHit",
-    "HistoryRewriteResult",
     "RestoreResult",
     "ScanReport",
     "StackGuard",
@@ -50,14 +48,12 @@ __all__ = [
     "VerifyResult",
     "detect_git_host",
     "detect_stacks",
-    "has_git_filter_repo",
     "install_guards",
     "open_phased_prs",
     "open_statement_pr",
     "parse_git_host",
     "render_statement",
     "restore_backup",
-    "rewrite_git_history",
     "scan_git_history",
     "scan_machine",
     "scan_repo",

@@ -5,10 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-import pytest
-
 from kill_claude.guards.registry import install_guards
-from kill_claude.history import has_git_filter_repo, rewrite_git_history
 from kill_claude.scanner import scan_repo
 from kill_claude.sweeper import sweep_repo
 
@@ -60,31 +57,6 @@ def test_p1_guard_does_not_block_its_own_javascript_eslint_fragment(tmp_path: Pa
     _git(tmp_path, "add", ".")
     ok = _git(tmp_path, "commit", "-m", "chore: install kill-claude guards", check=False)
     assert ok.returncode == 0, ok.stderr
-
-
-@pytest.mark.skipif(not has_git_filter_repo(), reason="git-filter-repo not installed")
-def test_p0_history_refuses_dirty_tree_and_preserves_similar_filename(tmp_path: Path) -> None:
-    repo = tmp_path / "hist"
-    repo.mkdir()
-    _git(repo, "init")
-    _git(repo, "config", "user.name", "Test Dev")
-    _git(repo, "config", "user.email", "dev@example.com")
-    (repo / "NOT_CLAUDE.md").write_text("# Keep me\n")
-    (repo / "claude.md").write_text("# Lowercase banned\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "init")
-
-    # Dirty tree must be refused
-    (repo / "uncommitted.txt").write_text("wip")
-    refused = rewrite_git_history(repo, dry_run=False, backup_root=tmp_path / "bak")
-    assert refused.error and "uncommitted changes" in refused.error
-    (repo / "uncommitted.txt").unlink()
-
-    # Clean tree rewrites lowercase claude.md while keeping NOT_CLAUDE.md
-    ok = rewrite_git_history(repo, dry_run=False, backup_root=tmp_path / "bak")
-    assert ok.error is None
-    assert (repo / "NOT_CLAUDE.md").exists()
-    assert not (repo / "claude.md").exists()
 
 
 def test_p2_scan_counts_reverse_symlink_alone(tmp_path: Path) -> None:

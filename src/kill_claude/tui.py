@@ -42,7 +42,6 @@ from textual.widgets import (
 from textual.widgets.option_list import Option
 
 from kill_claude.guards.registry import TOP_20_STACKS, detect_stacks, install_guards
-from kill_claude.history import has_git_filter_repo, rewrite_git_history
 from kill_claude.patterns import PRUNE_DIRS
 from kill_claude.pr import (
     GitHostInfo,
@@ -906,11 +905,6 @@ class KillClaudeApp(App[None]):
                                 id="chk-repo-guards",
                             )
                             yield Button("Edit Stacks...", id="btn-edit-stacks")
-                        yield Checkbox(
-                            "Rewrite Git history via git-filter-repo (optional — mirror backup, no force-push)",
-                            value=False,
-                            id="chk-repo-history",
-                        )
 
                     # PR Options (shown only for repo_pr)
                     with Vertical(id="plan-pr", classes="plan-card"):
@@ -965,11 +959,6 @@ class KillClaudeApp(App[None]):
                             "Also remove /Applications/Claude.app (not archived)",
                             value=False,
                             id="chk-global-apps",
-                        )
-                        yield Checkbox(
-                            "Rewrite Git history on selected clean repos (optional, mirror backup)",
-                            value=False,
-                            id="chk-global-history",
                         )
                         yield Checkbox(
                             "Also open PRs on selected clean repos (off = local changes only)",
@@ -1434,13 +1423,6 @@ class KillClaudeApp(App[None]):
         if mode in {"repo_pr", "repo_local"}:
             do_sweep = self.query_one("#chk-repo-sweep", Checkbox).value
             do_guards = self.query_one("#chk-repo-guards", Checkbox).value
-            do_history = self.query_one("#chk-repo-history", Checkbox).value
-            if mode == "repo_pr" and do_history:
-                self.notify(
-                    "History rewrite changes SHAs and cannot be combined with a normal PR. Run it in Repo Sweep (Local) separately.",
-                    severity="warning",
-                )
-                return None
 
             pr_style_rs = self.query_one("#pr-style", RadioSet)
             phased = pr_style_rs.pressed_button is not None and pr_style_rs.pressed_button.id == "pr-phased"
@@ -1452,7 +1434,6 @@ class KillClaudeApp(App[None]):
                 "do_sweep": do_sweep,
                 "do_guards": do_guards,
                 "stacks": list(self._selected_stacks),
-                "do_history": do_history,
                 "phased": phased,
                 "with_docs": with_docs,
                 "dirty_count": snap.repo_ctx.dirty_count,
@@ -1462,11 +1443,6 @@ class KillClaudeApp(App[None]):
             lines: list[str] = []
             if do_sweep:
                 lines.append("  • Migrate & sweep Claude configs (backup created first)")
-            if do_history:
-                if do_sweep:
-                    lines.append("  • Commit migrated AGENTS.md/.agents/ locally, then [bold red]rewrite Git history[/bold red] (mirror backup, no force-push)")
-                else:
-                    lines.append("  • [bold red]Rewrite Git history[/bold red] (mirror backup, no force-push)")
             if do_guards:
                 stk = ", ".join(self._selected_stacks) or "universal CI + hooks"
                 lines.append(f"  • Install ban guards ({stk})")
@@ -1490,8 +1466,8 @@ class KillClaudeApp(App[None]):
                 "target_line": _shorten_path(snap.target),
                 "summary_lines": lines,
                 "confirm_label": "Apply Sweep",
-                "destructive": do_history,
-                "confirm_phrase": f"REWRITE {snap.target.name}" if do_history else None,
+                "destructive": False,
+                "confirm_phrase": None,
             }
             return plan, confirm_spec
 
@@ -1525,17 +1501,10 @@ class KillClaudeApp(App[None]):
             do_repo = self.query_one("#chk-global-repo", Checkbox).value
             do_machine = self.query_one("#chk-global-machine", Checkbox).value
             include_apps = self.query_one("#chk-global-apps", Checkbox).value
-            do_history = self.query_one("#chk-global-history", Checkbox).value
             do_pr = self.query_one("#chk-global-pr", Checkbox).value
             gprs = self.query_one("#global-pr-style", RadioSet)
             phased = gprs.pressed_button is not None and gprs.pressed_button.id == "gpr-phased"
 
-            if do_pr and do_history:
-                self.notify(
-                    "History rewrite cannot be combined with opening PRs in Global Sweep. Run separately.",
-                    severity="warning",
-                )
-                return None
             if not (do_repo and chosen_repos) and not do_machine:
                 self.notify("Select at least one repository or local machine cleanup.", severity="warning")
                 return None
@@ -1545,7 +1514,6 @@ class KillClaudeApp(App[None]):
                 "repos": chosen_repos if do_repo else [],
                 "do_machine": do_machine,
                 "include_apps": include_apps,
-                "do_history": do_history,
                 "do_pr": do_pr,
                 "phased": phased,
             }
@@ -1556,8 +1524,6 @@ class KillClaudeApp(App[None]):
                 f"  • PRs: {'Open PR(s) per clean repo' if do_pr else 'Local changes only (no push/PR)'}",
                 f"  • Local machine (~): {'Archive & clean' if do_machine else 'Untouched'}",
             ]
-            if do_history:
-                lines.append("  • [bold red]Rewrite Git history[/bold red] on clean repos (mirror backup first)")
             if include_apps and do_machine:
                 lines.append("  • [bold red]Remove /Applications/Claude.app (not archived)[/bold red]")
             confirm_spec = {
@@ -1575,27 +1541,20 @@ class KillClaudeApp(App[None]):
     def _validate_apply_plan(self, plan: dict[str, Any]) -> bool:
         """Shared fail-closed apply validator used by both Direct Run and Apply-from-Dry-Run."""
         mode = plan["mode"]
-        if plan.get("do_history") and not has_git_filter_repo():
-            self.notify("git-filter-repo is not installed (`brew install git-filter-repo`).", severity="error")
-            return False
-        if mode in {"repo_pr", "repo_local"}:
+        if mode == "repo_pr":
             target: Path = plan["target"]
-            if mode == "repo_pr" and plan.get("do_history"):
-                self.notify("History rewrite cannot be combined with opening a PR.", severity="warning")
+            live_ctx = _inspect_repo_context(target)
+            if not live_ctx.is_git_repo:
+                self.notify("Target is not a Git repository.", severity="error")
                 return False
-            if mode == "repo_pr" or plan.get("do_history"):
-                live_ctx = _inspect_repo_context(target)
-                if not live_ctx.is_git_repo:
-                    self.notify("Target is not a Git repository.", severity="error")
-                    return False
-                if live_ctx.dirty_count != 0:
-                    msg = (
-                        "Unable to verify Git working tree status."
-                        if live_ctx.dirty_count < 0
-                        else f"Working tree has {live_ctx.dirty_count} uncommitted change(s). Commit or stash first."
-                    )
-                    self.notify(msg, severity="warning")
-                    return False
+            if live_ctx.dirty_count != 0:
+                msg = (
+                    "Unable to verify Git working tree status."
+                    if live_ctx.dirty_count < 0
+                    else f"Working tree has {live_ctx.dirty_count} uncommitted change(s). Commit or stash first."
+                )
+                self.notify(msg, severity="warning")
+                return False
         return True
 
     def _start_dry_run(self) -> None:
@@ -1707,16 +1666,6 @@ class KillClaudeApp(App[None]):
 
             elif mode == "repo_local":
                 target = plan["target"]
-                if plan["do_history"]:
-                    hres = rewrite_git_history(target, dry_run=True)
-                    if hres.error:
-                        self.call_from_thread(self._append_run_line, op_id, f"  [bold red]History blocker:[/bold red] {escape(hres.error)}")
-                    else:
-                        self.call_from_thread(
-                            self._append_run_line,
-                            op_id,
-                            f"\n[bold cyan]History rewrite (dry-run, runs first):[/bold cyan] {hres.hits_before} historical hit(s) would be rewritten.",
-                        )
                 if plan["do_sweep"]:
                     sw = sweep_repo(target, migrate=True, dry_run=True)
                     self.call_from_thread(
@@ -1778,13 +1727,6 @@ class KillClaudeApp(App[None]):
                             else:
                                 self.call_from_thread(self._append_run_line, op_id, f"  [green]WOULD OPEN PR:[/green] {escape(res.branch)} ({len(res.files_updated)} change(s))")
                     else:
-                        if plan["do_history"]:
-                            hres = rewrite_git_history(rpath, dry_run=True)
-                            self.call_from_thread(
-                                self._append_run_line,
-                                op_id,
-                                f"  [magenta]HISTORY:[/magenta] {hres.hits_before} historical hit(s)" if not hres.error else f"  [red]HISTORY BLOCKER:[/red] {escape(hres.error)}",
-                            )
                         sw = sweep_repo(rpath, migrate=True, dry_run=True)
                         gr = install_guards(rpath, stack_ids=hit.stacks, dry_run=True, activate_githooks=True)
                         self.call_from_thread(
@@ -1961,16 +1903,6 @@ class KillClaudeApp(App[None]):
 
             elif mode == "repo_local":
                 target = plan["target"]
-                history_ready = True
-                if plan["do_history"]:
-                    live = _inspect_repo_context(target)
-                    if live.dirty_count != 0:
-                        history_ready = False
-                        self.call_from_thread(
-                            self._append_run_line,
-                            op_id,
-                            "  [bold red]✗ History skipped:[/bold red] working tree is dirty or unverified.",
-                        )
                 if plan["do_sweep"]:
                     sw = sweep_repo(target, migrate=True, dry_run=False)
                     self.call_from_thread(
@@ -1982,33 +1914,6 @@ class KillClaudeApp(App[None]):
                         self.call_from_thread(self._append_run_line, op_id, f"    Backup: {escape(str(sw.backup_archive))}")
                     for w in sw.warnings[:10]:
                         self.call_from_thread(self._append_run_line, op_id, f"    [yellow]! {escape(w)}[/yellow]")
-                if plan["do_history"] and history_ready:
-                    # Commit migrated AGENTS.md/.agents/ locally before git-filter-repo so migrated files survive history purge.
-                    if plan["do_sweep"]:
-                        st_chk = _run_cancellable(["git", "-C", str(target), "status", "--porcelain"], text=True)
-                        if st_chk.returncode == 0 and st_chk.stdout.strip():
-                            _run_cancellable(["git", "-C", str(target), "add", "-A"], text=True)
-                            cmt = _run_cancellable(
-                                ["git", "-C", str(target), "commit", "--no-verify", "-m", "chore(declaude): migrate Claude configs to AGENTS.md"],
-                                text=True,
-                            )
-                            if cmt.returncode != 0:
-                                history_ready = False
-                                self.call_from_thread(
-                                    self._append_run_line,
-                                    op_id,
-                                    f"  [bold red]✗ Pre-rewrite commit failed:[/bold red] {escape(cmt.stderr.strip())}",
-                                )
-                    if history_ready:
-                        hres = rewrite_git_history(target, dry_run=False)
-                        if hres.error:
-                            self.call_from_thread(self._append_run_line, op_id, f"  [bold red]✗ History:[/bold red] {escape(hres.error)}")
-                        else:
-                            self.call_from_thread(
-                                self._append_run_line,
-                                op_id,
-                                f"  [bold green]✓ History rewritten:[/bold green] {hres.hits_before} -> {hres.hits_after} (mirror: {escape(str(hres.backup_mirror))})",
-                            )
                 if plan["do_guards"]:
                     gr = install_guards(target, stack_ids=plan["stacks"], dry_run=False, activate_githooks=True)
                     self.call_from_thread(
@@ -2085,24 +1990,6 @@ class KillClaudeApp(App[None]):
                                 self.call_from_thread(self._append_run_line, op_id, f"    [yellow]! {escape(w)}[/yellow]")
                     else:
                         sw = sweep_repo(rpath, migrate=True, dry_run=False)
-                        if plan["do_history"]:
-                            st_chk = _run_cancellable(["git", "-C", str(rpath), "status", "--porcelain"], text=True)
-                            hist_ok = True
-                            if st_chk.returncode == 0 and st_chk.stdout.strip():
-                                _run_cancellable(["git", "-C", str(rpath), "add", "-A"], text=True)
-                                cmt = _run_cancellable(
-                                    ["git", "-C", str(rpath), "commit", "--no-verify", "-m", "chore(declaude): migrate Claude configs to AGENTS.md"],
-                                    text=True,
-                                )
-                                hist_ok = cmt.returncode == 0
-                            if hist_ok:
-                                hres = rewrite_git_history(rpath, dry_run=False)
-                                if hres.error:
-                                    self.call_from_thread(self._append_run_line, op_id, f"  [red]✗ History:[/red] {escape(hres.error)}")
-                                else:
-                                    self.call_from_thread(self._append_run_line, op_id, f"  [green]✓ History:[/green] {hres.hits_before} -> {hres.hits_after}")
-                            else:
-                                self.call_from_thread(self._append_run_line, op_id, "  [red]✗ History skipped (pre-rewrite commit failed)[/red]")
                         gr = install_guards(rpath, stack_ids=hit.stacks, dry_run=False, activate_githooks=True)
                         self.call_from_thread(
                             self._append_run_line,
