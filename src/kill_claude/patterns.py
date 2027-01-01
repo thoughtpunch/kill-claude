@@ -99,12 +99,3 @@ MACHINE_TRACE_PATHS: tuple[str, ...] = (
     "~/Library/Saved Application State/com.anthropic.claudefordesktop.savedState",
     "/Applications/Claude.app",
 )
-
-# History paths purged by git-filter-repo
-HISTORY_BANNED_PATHS: tuple[str, ...] = (
-    "CLAUDE.md",
-    "CLAUDE.local.md",
-    ".claude",
-    ".claude-plugin",
-    ".claudeignore",
-)

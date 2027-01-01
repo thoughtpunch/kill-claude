@@ -25,21 +25,21 @@ Neither OpenAI nor Google is above scrutiny either, and self-hosted open-weight 
 
 ## What This Does
 
-`kill-claude` provides seven commands (via CLI, Python library API, and interactive Textual TUI):
+`kill-claude` provides six commands (via CLI, Python library API, and interactive Textual TUI):
 
 | Command | Mode Default | What It Does | Safety Guarantees |
 | :--- | :--- | :--- | :--- |
-| **`scan`** | Read-only | Audits a repository (including nested repos, dotfiles, lockfiles, manifests, workflows, and Git history) plus optional `--machine` paths for `sk-ant-*` API keys, all `ANTHROPIC_*`/`CLAUDE_*` env vars, SDK imports, model IDs, LiteLLM/OpenRouter/Vertex/Bedrock Claude routes (`anthropic/claude-*`, `bedrock/anthropic.claude-*`, `vertex_ai/claude-*`), and `claude`/`anthropic` identifiers & mentions. | Read-only; redacts secret snippets; separates benign `#DeClaude` doc prose (`informational_matches`) from blocking findings (`content_matches`); metadata-only macOS Keychain check. |
+| **`scan`** | Read-only | Audits a repository (including nested repos, dotfiles, lockfiles, manifests, workflows, and read-only Git history checks) plus optional `--machine` paths for `sk-ant-*` API keys, all `ANTHROPIC_*`/`CLAUDE_*` env vars, SDK imports, model IDs, LiteLLM/OpenRouter/Vertex/Bedrock Claude routes (`anthropic/claude-*`, `bedrock/anthropic.claude-*`, `vertex_ai/claude-*`), and `claude`/`anthropic` identifiers & mentions. | Read-only; redacts secret snippets; separates benign `#DeClaude` doc prose (`informational_matches`) from blocking findings (`content_matches`); metadata-only macOS Keychain check. |
 | **`sweep`** | Dry-run (`--apply` writes) | Migrates `CLAUDE.md` → `AGENTS.md`, `.claude/skills/` & `.claude/commands/` → `.agents/skills/`, `.claude-plugin/` → native `plugin.json` + `.codex-plugin/plugin.json`, and `.mcp.json` → `.agents/mcp_config.json` + `.codex/config.toml` before removing the old Claude files. | Creates a private (`0600`) `.tar.gz` backup before editing; promotes valid `AGENTS.md -> CLAUDE.md` reverse symlinks before deletion (refusing chains to non-instruction files like `.env`); preserves unmigrated files/settings/extensions by default. |
 | **`verify`** | Read-only | Validates that migrated `AGENTS.md`, `.agents/skills/*/SKILL.md`, `.codex/config.toml`, `.agents/mcp_config.json`, `plugin.json`, `.githooks/*`, `.kill-claude/*`, and CI YAML configs are readable, syntactically valid, executable, and free of dangling Claude symlinks. | Read-only; supports `--json` for CI; runs automatically after local TUI repo sweeps. |
-| **`restore`** | Dry-run (`--apply` writes) | One-command undo for repository backup tarballs, machine backup tarballs (`~/backups/kill-claude/`), and bare Git mirror backups (`*.git`). | Dry-run by default; rejects TarSlip, root overwrites, symlink-ancestor escapes, and unsafe hardlinks; atomic `0600` file writes; preserves post-backup branches (never `--prune`); refuses dirty Git trees without `--force`. |
-| **`history`** | Dry-run (`--apply` rewrites) | Rewrites Git history via [`git-filter-repo`](https://github.com/newren/git-filter-repo) to purge historical `CLAUDE.md`/`.claude/` paths and strip `Co-Authored-By: Claude` / `Generated with Claude Code` trailers. Optional flags add `--rewrite-authors` (`--mailmap`), `--prune-claude-branches`, and `--include-mcp-workflows`. | Refuses dirty working trees; creates a full `git clone --mirror` backup first; preserves human co-authors (e.g., "Claude Monet"); never auto-force-pushes (prints explicit OID-bound `--force-with-lease` commands). |
+| **`restore`** | Dry-run (`--apply` writes) | One-command undo for repository backup tarballs and machine backup tarballs (`~/backups/kill-claude/`) (also supports legacy `.git` mirror backups). | Dry-run by default; rejects TarSlip, root overwrites, symlink-ancestor escapes, and unsafe hardlinks; atomic `0600` file writes; preserves post-backup branches (never `--prune`); refuses dirty Git trees without `--force`. |
 | **`guard`** | Writes (`--dry-run` previews) | Installs forward-looking bans: GitHub Actions workflow, GitLab CI template, `.pre-commit-config.yaml`, native `.githooks/` (`pre-commit` + `commit-msg`), and native linter/dependency ban fragments for the **Top 20 languages & frameworks**. | Never overwrites any differing existing workflow, hook, or config file without `--overwrite`; scans all staged text files (including custom `.githooks/*.sh`) for `sk-ant-*` keys (`git grep -I`). |
 | **`pr`** | Dry-run (`--apply` publishes) | Runs a clean migration branch, idempotently adds a dated `#DeClaude` policy note to `README.md` and `CHANGELOG.md`, pushes, and opens a PR/MR (single mega-PR or `--phased` 2-PR split) across GitHub (`gh`), GitLab (`glab` / push options), Codeberg/Gitea/Forgejo (`tea`), or pre-filled compare URLs on any Git host. | Verifies clean tree, exact base SHA against live `origin/<base>`, non-ignored destinations, case-preserving `AGENTS.md`/`agents.md` staging, and scoped index verification; never alters your `LICENSE` (optional `--mitnc-note` adds an informational review link only). |
 
 **What this intentionally does *not* do:**
+- Does **not** rewrite Git history or force-push commits — commit history is left intact (if you explicitly want history rewriting, use dedicated tools like [`newren/git-filter-repo`](https://github.com/newren/git-filter-repo) or [`ediiloupatty/declaude`](https://github.com/ediiloupatty/declaude) separately).
 - Does **not** silently edit your application source code, dependencies, or CI workflows — those are reported for deliberate manual review.
-- Does **not** auto-force-push rewritten Git history, auto-delete unmigrated local settings, or silently modify your `LICENSE`.
+- Does **not** auto-delete unmigrated local settings or silently modify your `LICENSE`.
 - Does **not** bundle or auto-install external archival, uninstaller, or forensic tools (see [Related Projects & Scope Boundary](#related-projects--scope-boundary)).
 
 ---
@@ -65,11 +65,8 @@ kill-claude scan . --machine          # Read-only audit (repo + git history + lo
 kill-claude sweep .                   # Dry-run preview of migration & removal
 kill-claude sweep . --apply           # Migrate CLAUDE.md/.claude/.mcp.json -> AGENTS.md/.agents/.codex
 kill-claude verify .                  # Validate migrated AGENTS.md, skills, MCP TOML/JSON, hooks & CI
-kill-claude restore <backup> .        # Dry-run preview restoring a repo/machine tarball or .git mirror
-kill-claude restore <backup> . --apply  # Apply one-command rollback from a backup tarball or mirror
-# Review and commit the sweep first
-kill-claude history . --apply         # Mirror-backup + git-filter-repo purge of Claude paths & Co-Authored-By trailers
-kill-claude history . --apply --rewrite-authors --prune-claude-branches --include-mcp-workflows  # Opt-in deep history cleanup
+kill-claude restore <backup> .        # Dry-run preview restoring a repo/machine backup tarball
+kill-claude restore <backup> . --apply  # Apply one-command rollback from a backup tarball
 kill-claude guard . --dry-run         # Preview CI + git hooks + native linter bans
 kill-claude guard .                   # Auto-detect stacks & install guards (use --all-stacks for all Top-20)
 kill-claude pr . --mitnc-note         # Dry-run preview of a #DeClaude statement PR (README + CHANGELOG + sweep)
@@ -140,7 +137,6 @@ undo = kill_claude.restore_backup(Path("/path/to/repository-backup.tar.gz"), Pat
 - Prose mentions of Claude or Anthropic inside documentation files (`README.md`, `CHANGELOG.md`, `STATEMENT.md`, `LICENSE`, `NOTICE`, `CONTRIBUTING.md`, etc.) are separated into `informational_matches` so `#DeClaude` statements do not trigger false-dirty scans, while real keys, SDK imports, model IDs, or endpoints inside docs — as well as code files named `README.py` or `license-check.sh` — remain blocking `content_matches`.
 - Exact copies of generated guard files are exempt from working-tree content checks because they contain the prohibited patterns by design.
 - `sweep` operates on the selected repository (run separately per nested repo) and preserves application code, dependency declarations, workflow files, and prose for manual review. `--force-delete` permits removal of unmigrated configuration, including local settings.
-- `history` removes selected paths and message trailers by default (with opt-in flags for `--rewrite-authors`, `--prune-claude-branches`, and `--include-mcp-workflows`). Exit `1` indicates an execution or historical scan error; exit `2` means working-tree or historical findings remain for manual review. Printed push/delete commands use explicit OID-bound leases on the original branch tips; no tags are pushed.
 
 ---
 
@@ -163,9 +159,9 @@ undo = kill_claude.restore_backup(Path("/path/to/repository-backup.tar.gz"), Pat
 
 Local repo/machine tooling cannot reach hosted services or OS secret stores. Complete these steps manually:
 
-- **Rotate credentials:** Immediately revoke and rotate any `ANTHROPIC_API_KEY` or OAuth token that was ever committed to Git or stored in `.env` / `.mcp.json` (even after `git-filter-repo`).
+- **Rotate credentials:** Immediately revoke and rotate any `ANTHROPIC_API_KEY` or OAuth token that was ever committed to Git or stored in `.env` / `.mcp.json`.
 - **OS credential stores & alternate profiles:** Check macOS Keychain (e.g., `Claude Code-credentials`, surfaced metadata-only by `scan --machine`), Linux Secret Service / Windows Credential Manager, alternate `CLAUDE_CONFIG_DIR` folders (e.g., `~/.claude-work`), IDE extensions (VS Code / Cursor / JetBrains), and installed CLI binaries.
-- **GitHub / GitLab hosted surfaces:** Remove the Claude GitHub App installation, delete hosted repository/organization secrets (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`), review historical PR comments/reviews by `claude[bot]`, note that GitHub retains cached `refs/pull/*` refs and public forks outside your clone, and reconcile any diverged remote branches before force-pushing.
+- **GitHub / GitLab hosted surfaces:** Remove the Claude GitHub App installation, delete hosted repository/organization secrets (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`), and review historical PR comments/reviews by `claude[bot]`.
 
 ---
 
@@ -173,18 +169,17 @@ Local repo/machine tooling cannot reach hosted services or OS secret stores. Com
 
 | Component | Prior Art Reused | Why |
 | :--- | :--- | :--- |
-| **Git History Rewriting** | [`newren/git-filter-repo`](https://github.com/newren/git-filter-repo) (13.6k★) | Official Git-recommended history rewriter — avoids fragile custom git plumbing. `kill-claude` wraps it with a mandatory `git clone --mirror` backup and never auto-force-pushes. |
-| **Interactive TUI** | [`Textualize/textual`](https://github.com/Textualize/textual) (37.9k★, MIT) | Cross-platform Python TUI with checkboxes, tabs, live scan logs, and explicit confirmation gates. |
+| **Interactive TUI** | [`Textualize/textual`](https://github.com/Textualize/textual) (37.9k★, MIT) | Cross-platform Python TUI with checkboxes, wizard flow, live scan logs, and explicit confirmation gates. |
 | **Agent Instructions** | [`agentsmd/agents.md`](https://github.com/agentsmd/agents.md) (26.2k★, MIT) | Open `AGENTS.md` standard natively read by Antigravity, Codex, opencode, and other harnesses. |
 | **Agent Skills** | [`vercel-labs/skills`](https://github.com/vercel-labs/skills) (45.7k★, MIT) | Open `.agents/skills/<name>/SKILL.md` format shared across harnesses. |
 | **Git Hook Enforcement** | [`pre-commit/pre-commit`](https://github.com/pre-commit/pre-commit) (15.7k★, MIT) + native `.githooks/` | Zero-dependency shell hooks + `.pre-commit-config.yaml` + GitHub Actions & GitLab CI workflows. |
-| **Built Here** | `kill-claude` Library, CLI & TUI | Unifies scanning, safe migration (including reverse-symlink rescue and `.mcp.json` dual-emit), history scrubbing, machine cleanup, `#DeClaude` statement PRs, and Top-20 stack ban generation in one workflow. |
+| **Built Here** | `kill-claude` Library, CLI & TUI | Unifies scanning, safe migration (including reverse-symlink rescue and `.mcp.json` dual-emit), post-migration verification, backup rollback, machine cleanup, `#DeClaude` statement PRs, and Top-20 stack ban generation in one workflow. |
 
 ---
 
 ## Safety and Enforcement Status
 
-- An applied repository sweep creates a private (`0600`) tar archive of affected source and existing destination entries in a unique sibling directory before changing files (machine sweeps archive into `~/backups/kill-claude/`, and history rewrites create a bare `.git` mirror backup). Keep these backups private: they may contain confidential data. Preview or roll back any backup with `kill-claude restore <backup> [target]` (add `--apply` to write).
+- An applied repository sweep creates a private (`0600`) tar archive of affected source and existing destination entries in a unique sibling directory before changing files (machine sweeps archive into `~/backups/kill-claude/`). Keep these backups private: they may contain confidential data. Preview or roll back any backup with `kill-claude restore <backup> [target]` (add `--apply` to write).
 - Unsupported local instructions, ignore files, symlinked sources, or conflicting configurations are kept for manual review by default. Review any warnings before opting to delete them.
 - Scan results do not include source-line snippets. Exit code `0` is a clean completed scan, `1` indicates findings, and `2` indicates an incomplete scan. Sweep and guard return `2` if warnings or conflicts remain.
 - Native linter fragments are **generated**, not automatically integrated or validated as active. Follow the instructions in each fragment and configure your CI to invoke the corresponding linter. GitLab CI requires importing its generated workflow from the root pipeline. A generated CI workflow is not a required check unless the repository owner configures branch protection.

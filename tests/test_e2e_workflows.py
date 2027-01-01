@@ -20,7 +20,6 @@ from textual.widgets import (
 )
 
 from kill_claude.cli import cli_entry, main
-from kill_claude.history import has_git_filter_repo
 from kill_claude.pr import open_statement_pr
 from kill_claude.scanner import scan_machine
 from kill_claude.sweeper import sweep_machine
@@ -274,31 +273,27 @@ async def test_tui_all_four_modes_clicks_80x24_and_global_toctou(tmp_path: Path)
             assert len(app_p._last_pr_urls) == 2
             assert _git(r_phased, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main"
 
-    # 3. Mode 2 (Local + History Rewrite -> AGENTS.md survives + verify passes)
-    if has_git_filter_repo():
-        r_loc = ws / "repo-local-hist"
-        _seed_clauded_repo(r_loc, include_mcp=True)
-        app_l = KillClaudeApp(r_loc)
-        async with app_l.run_test(size=(106, 32)) as pilot:
-            await pilot.pause()
-            await app_l.workers.wait_for_complete()
-            await pilot.pause()
-            await pilot.click("#mode-repo-local")
-            await pilot.pause()
-            await pilot.click("#btn-scan-preview")
-            await app_l.workers.wait_for_complete()
-            await pilot.pause()
-            await pilot.click("#chk-repo-history")
-            await pilot.pause()
-            await pilot.click("#btn-run-sweep")
-            await pilot.pause()
-            app_l.screen.query_one("#confirm-phrase-input", Input).value = "REWRITE repo-local-hist"
-            await pilot.pause()
-            await pilot.click("#btn-modal-confirm")
-            await app_l.workers.wait_for_complete()
-            await pilot.pause()
-        assert (r_loc / "AGENTS.md").is_file() and not (r_loc / "CLAUDE.md").exists()
-        assert verify_repo(r_loc).ok
+    # 3. Mode 2 (Local Sweep + Guards -> AGENTS.md created & verify passes, no history rewrite option)
+    r_loc = ws / "repo-local-clean"
+    _seed_clauded_repo(r_loc, include_mcp=True)
+    app_l = KillClaudeApp(r_loc)
+    async with app_l.run_test(size=(106, 32)) as pilot:
+        await pilot.pause()
+        await app_l.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.click("#mode-repo-local")
+        await pilot.pause()
+        await pilot.click("#btn-scan-preview")
+        await app_l.workers.wait_for_complete()
+        await pilot.pause()
+        assert not app_l.query("#chk-repo-history")
+        await pilot.click("#btn-run-sweep")
+        await pilot.pause()
+        await pilot.click("#btn-modal-confirm")
+        await app_l.workers.wait_for_complete()
+        await pilot.pause()
+    assert (r_loc / "AGENTS.md").is_file() and not (r_loc / "CLAUDE.md").exists()
+    assert verify_repo(r_loc).ok
 
     # 4. Mode 3 (Machine Sweep) + Mode 4 (Global Sweep + TOCTOU dirty repo skipped)
     gws = tmp_path / "global-ws"

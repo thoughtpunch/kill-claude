@@ -48,7 +48,7 @@ def test_cli_scan_sweep_guard_and_stacks(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_textual_wizard_local_sweep_and_confirmation_modal(tmp_path: Path) -> None:
-    from textual.widgets import Checkbox, RadioButton
+    from textual.widgets import RadioButton
 
     (tmp_path / "CLAUDE.md").write_text("# Detect me\n")
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n')
@@ -67,8 +67,8 @@ async def test_textual_wizard_local_sweep_and_confirmation_modal(tmp_path: Path)
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert app.step == 2
-        # History rewrite must be OFF by default
-        assert app.query_one("#chk-repo-history", Checkbox).value is False
+        # History rewrite option is intentionally absent; auto-detected Python stack is selected
+        assert not app.query("#chk-repo-history")
         assert app._selected_stacks == ["python"]
 
         # Dry Run simulates the exact plan without modifying a single file
@@ -138,9 +138,9 @@ async def test_textual_wizard_global_mode_typed_confirm_and_clean_exit(tmp_path:
         await app.workers.wait_for_complete()
         await pilot.pause()
         assert app.step == 2
-        # Global PRs and History rewrite must be OFF by default
+        # Global PRs must be OFF by default and history rewrite is absent
         assert app.query_one("#chk-global-pr", Checkbox).value is False
-        assert app.query_one("#chk-global-history", Checkbox).value is False
+        assert not app.query("#chk-global-history")
 
         # Clicking Run Global Sweep requires exact typed confirmation "SWEEP ALL"
         await pilot.click("#btn-run-sweep")
@@ -202,13 +202,8 @@ def test_global_target(tmp_path: Path, monkeypatch) -> None:
     assert (target / "AGENTS.md").exists()
 
 
-def test_working_content_survives_and_is_reported_after_history(tmp_path: Path) -> None:
+def test_working_content_survives_and_is_reported_after_sweep(tmp_path: Path) -> None:
     import subprocess
-
-    from kill_claude.history import has_git_filter_repo
-
-    if not has_git_filter_repo():
-        pytest.skip("git-filter-repo unavailable")
 
     def git(*args):
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
@@ -235,10 +230,6 @@ def test_working_content_survives_and_is_reported_after_history(tmp_path: Path) 
     runner = CliRunner()
     sweep = runner.invoke(main, ["sweep", str(tmp_path), "--apply", "--force-delete"])
     assert sweep.exit_code == 2 and "SYNTHETICEXAMPLE" not in sweep.output
-    git("add", ".")
-    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "migration")
-    history = runner.invoke(main, ["history", str(tmp_path), "--apply"])
-    assert history.exit_code == 2 and "Review required" in history.output
     scan = runner.invoke(main, ["scan", str(tmp_path), "--json"])
     assert scan.exit_code == 1 and "SYNTHETICEXAMPLE" not in scan.output
     payload = json.loads(scan.output)

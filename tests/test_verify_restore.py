@@ -8,12 +8,10 @@ import subprocess
 import tarfile
 from pathlib import Path
 
-import pytest
 from click.testing import CliRunner
 
 from kill_claude.cli import main
 from kill_claude.guards.registry import install_guards
-from kill_claude.history import has_git_filter_repo, rewrite_git_history
 from kill_claude.restore import restore_backup
 from kill_claude.sweeper import sweep_machine, sweep_repo
 from kill_claude.verify import verify_repo
@@ -146,10 +144,7 @@ def test_restore_repo_and_machine_backup_tarballs_and_reject_tarslip(tmp_path: P
     assert blocked_sym.error and "escaping target root" in blocked_sym.error
 
 
-def test_restore_git_mirror_undoes_history_rewrite(tmp_path: Path) -> None:
-    if not has_git_filter_repo():
-        pytest.skip("git-filter-repo unavailable")
-
+def test_restore_git_mirror_undoes_commit_changes_and_respects_dirty_gate(tmp_path: Path) -> None:
     repo = tmp_path / "hist-repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -158,27 +153,31 @@ def test_restore_git_mirror_undoes_history_rewrite(tmp_path: Path) -> None:
     (repo / "CLAUDE.md").write_text("# Old rules\n")
     (repo / "app.py").write_text("print('hi')\n")
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-m", "init\n\nCo-Authored-By: claude[bot] <noreply@anthropic.com>")
+    _git(repo, "commit", "-m", "init")
     orig_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
 
-    hres = rewrite_git_history(repo, dry_run=False)
-    assert hres.error is None and hres.backup_mirror is not None
+    # Create a bare mirror backup (like a legacy backup mirror) and mutate HEAD
+    mirror = tmp_path / "hist-repo-backup.git"
+    subprocess.run(["git", "clone", "--mirror", str(repo), str(mirror)], check=True, capture_output=True)
+    (repo / "CLAUDE.md").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "remove claude")
     assert _git(repo, "rev-parse", "HEAD").stdout.strip() != orig_sha
     assert not (repo / "CLAUDE.md").exists()
 
     # Dry-run preview then real mirror restore brings back exact original commit & CLAUDE.md
-    dry = restore_backup(Path(hres.backup_mirror), repo, dry_run=True)
+    dry = restore_backup(mirror, repo, dry_run=True)
     assert dry.error is None and dry.kind == "git_mirror"
-    applied = restore_backup(Path(hres.backup_mirror), repo, dry_run=False)
+    applied = restore_backup(mirror, repo, dry_run=False)
     assert applied.error is None
     assert _git(repo, "rev-parse", "HEAD").stdout.strip() == orig_sha
     assert (repo / "CLAUDE.md").exists()
 
     # Dirty tree refused without --force, allowed with --force
     (repo / "dirty.txt").write_text("wip\n")
-    dirty_refused = restore_backup(Path(hres.backup_mirror), repo, dry_run=False, force=False)
+    dirty_refused = restore_backup(mirror, repo, dry_run=False, force=False)
     assert dirty_refused.error and "uncommitted or untracked" in dirty_refused.error
-    dirty_forced = restore_backup(Path(hres.backup_mirror), repo, dry_run=False, force=True)
+    dirty_forced = restore_backup(mirror, repo, dry_run=False, force=True)
     assert dirty_forced.error is None
 
 

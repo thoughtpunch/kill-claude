@@ -19,7 +19,8 @@ def test_public_library_exports_and_version_parity() -> None:
         "scan_machine",
         "sweep_repo",
         "sweep_machine",
-        "rewrite_git_history",
+        "verify_repo",
+        "restore_backup",
         "install_guards",
         "detect_stacks",
         "open_statement_pr",
@@ -27,12 +28,14 @@ def test_public_library_exports_and_version_parity() -> None:
         "update_statement_docs",
         "ScanReport",
         "SweepResult",
-        "HistoryRewriteResult",
+        "VerifyResult",
+        "RestoreResult",
         "GuardInstallResult",
         "StatementPRResult",
         "TOP_20_STACKS",
     }
     assert expected <= set(kill_claude.__all__)
+    assert not hasattr(kill_claude, "rewrite_git_history")
     for symbol in expected:
         assert hasattr(kill_claude, symbol)
 
